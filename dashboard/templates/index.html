@@ -10,6 +10,7 @@
 
 <div class="card form-container">
     <form action="{{ url_for('dashboard.start_scan') }}" method="POST">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="form-group">
             <label for="target_url">Target API Base URL</label>
             <input type="url" id="target_url" name="target_url" placeholder="http://localhost:5001" required>

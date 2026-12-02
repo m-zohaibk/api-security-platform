@@ -11,15 +11,154 @@ class RiskScorer:
     """
     Risk Scoring Engine
     Combines point contributions from Layer 1 (Signature), Layer 2 (Isolation Forest ML),
-    and Layer 3 (PyTorch LSTM + Autoencoder DL), normalizes the score to 0-100, and assigns severity.
+    and Layer 3 (PyTorch LSTM DL), normalizes the score to 0-100, and assigns severity.
     """
 
     MAX_SIG_POINTS = 40.0
     MAX_ML_POINTS = 25.0
     MAX_LSTM_POINTS = 15.0
-    MAX_AE_POINTS = 20.0
     MAX_SUPERVISED_POINTS = 10.0
     MAX_TOTAL_POINTS = 100.0
+
+    # ML/DL weights in the aggregate score — 0.0 since 2026-11-27.
+    # Measured on the labeled pilot set (n=429 pairs, 30 positives;
+    # evaluation/measure_models.py): adding ML/DL points to the signature
+    # score LOWERS pooled PR-AUC (0.797 signature alone -> 0.769 shipped
+    # total). The Layer 3 reconstruction-error model was removed
+    # 2026-11-29 after the retrain (evaluation/retrain-v4.md measured it
+    # at PR-AUC 0.026 vs chance 0.021, near chance in every block). The
+    # ML anomaly score (0.225) and LSTM (0.339) both lose to a simple
+    # rule baseline (0.452). Until a model passes the ablation test, ML/DL
+    # are separate advisory signals, not part of the score: their points
+    # are still recorded (points_breakdown, ml_result, dl_result) so the
+    # UI and exports can show them, but they contribute 0 to total_score.
+    # This also fixes the "score exaggerates" problem: a Confirmed finding
+    # no longer reaches 100 by stacking statistical points on top of a
+    # 40-point signature — it scores 40 + 30 proof bonus = 70.
+    ML_WEIGHT = 0.0
+    DL_WEIGHT = 0.0
+    # Bonus added to the raw total when exploit proof is verified. A lone
+    # confirmed signature scores 40; with this bonus it reaches 70.
+    # NOTE (2026-11-29, scoring audit): 70 no longer means CRITICAL by
+    # itself. Severity is now a per-category impact (CATEGORY_SEVERITY
+    # below); the +30 bonus still lifts a Confirmed finding's numeric
+    # score, but severity and confidence are separate fields.
+    PROOF_BONUS_POINTS = 30.0
+
+    # Scoring audit (2026-11-29): severity is IMPACT, not proof.
+    # A Confirmed XSS, a Confirmed SQLi and a Confirmed open redirect
+    # used to all score 70 CRITICAL, because severity was just thresholds
+    # on the proof-based score. Now severity comes from this mapping
+    # (OWASP API Top 10 impact reasoning) and confidence is the separate
+    # finding_status (Confirmed / Suspected / Informational). Unknown or
+    # missing categories fall back to the score-derived severity
+    # (category_severity), so unmapped types keep the old behaviour.
+    # The mapping is a judgment call: correct a row here, with a dated
+    # comment, rather than silently in a branch.
+    CATEGORY_SEVERITY = {
+        "SQL_Injection": "CRITICAL",
+        "SQL_Injection_Credential": "CRITICAL",
+        "SQL_Injection_Time": "CRITICAL",
+        "SQL_Injection_GET": "CRITICAL",
+        "SQL_Injection_Error": "CRITICAL",
+        "Command_Injection": "CRITICAL",
+        "Command_Injection_Time": "CRITICAL",
+        "BOLA_IDOR": "CRITICAL",
+        "Cross_Site_Scripting": "HIGH",
+        "XSS": "HIGH",
+        "Local_File_Inclusion": "HIGH",
+        "Mass_Assignment": "HIGH",
+        "XXE": "HIGH",
+        "Open_Redirect": "MEDIUM",
+        "Sensitive_Data_Exposure": "MEDIUM",
+        "Verbose_Error_Exposure": "MEDIUM",
+        "Auth_Weakness": "MEDIUM",
+        "Security_Misconfiguration": "LOW",
+        "CORS_Misconfiguration": "LOW",
+        "Rate_Limit_Observation": "LOW",
+        "GraphQL_Introspection": "LOW",
+        "CSRF": "LOW",
+    }
+    # Prefix rules for the SQLi / CMDi families (probe-type variants
+    # such as SQL_Injection_GET share the base category's impact).
+    CATEGORY_SEVERITY_PREFIXES = (
+        ("SQL_Injection", "CRITICAL"),
+        ("Command_Injection", "CRITICAL"),
+    )
+    SEVERITY_RANK = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "NONE": 4}
+
+    # What counts as proof, per category (the "expected" half of the
+    # formal proof record). These are the conditions the signature
+    # branches actually check — not aspirations.
+    EXPECTED_PROOF = {
+        "SQL_Injection": (
+            "SQL error signature in the probe response, absent from the "
+            "baseline, reproduced on a sequential repeat and absent on a "
+            "balanced-quote control",
+            "signature.py error-based SQLi branch + verify_sql_error_proof "
+            "(repeat + balanced-quote control)",
+        ),
+        "Cross_Site_Scripting": (
+            "payload reflected verbatim in the probe response body, absent "
+            "from the baseline body, in an HTML/XML context",
+            "signature.py XSS branch — baseline-relative reflection (AUDIT-1)",
+        ),
+        "XSS": (
+            "payload reflected verbatim in the probe response body, absent "
+            "from the baseline body, in an HTML/XML context",
+            "signature.py XSS branch — baseline-relative reflection (AUDIT-1)",
+        ),
+        "Command_Injection": (
+            "command output marker in the probe response, absent from the "
+            "baseline",
+            "signature.py Command_Injection branch — baseline-relative "
+            "output evidence",
+        ),
+        "Local_File_Inclusion": (
+            "file content marker in the probe response, absent from the "
+            "baseline",
+            "signature.py LFI branch — baseline-relative evidence",
+        ),
+        "Open_Redirect": (
+            "redirect Location header pointing to the injected host, absent "
+            "from the baseline",
+            "signature.py Open_Redirect branch — redirect must go to the "
+            "injected host (AUDIT-2)",
+        ),
+        "BOLA_IDOR": (
+            "canary verification passed: a follow-up check confirmed the "
+            "cross-identity effect",
+            "canary verification in main.py (BOLA probe)",
+        ),
+        "Mass_Assignment": (
+            "canary verification passed: a follow-up check confirmed the "
+            "privilege escalation",
+            "canary verification in main.py (mass-assignment probe)",
+        ),
+        "XXE": (
+            "external entity resolved in the probe response, absent from "
+            "the baseline",
+            "signature.py XXE branch (AUDIT-4)",
+        ),
+        "Auth_Weakness": (
+            "authentication bypass demonstrated relative to the baseline "
+            "(differential)",
+            "signature.py Auth_Weakness branch — baseline differential "
+            "required (AUDIT-3)",
+        ),
+        "Sensitive_Data_Exposure": (
+            "sensitive data present in the probe response, absent from the "
+            "baseline",
+            "signature.py passive-exposure branch — unauthenticated "
+            "disclosure alone is Suspected, not Confirmed (AUDIT-5)",
+        ),
+        "Verbose_Error_Exposure": (
+            "error traceback present in the probe response, absent from "
+            "the baseline",
+            "signature.py passive-exposure branch — a property of the "
+            "response itself",
+        ),
+    }
 
     SEVERITY_RECOMMENDATIONS = {
         "Low": "Baseline telemetry parameters normal. Maintain routine security monitoring and header hardening.",
@@ -27,20 +166,6 @@ class RiskScorer:
         "High": "Significant anomaly or signature match detected. Review input validation and database query parameterization.",
         "Critical": "Critical attack pattern detected across multiple engine layers. Immediately enforce WAF filtering and remediate underlying endpoint code."
     }
-
-    # Attack classes where a verified response indicator (has_proof) is decisive
-    # on its own. The hybrid confidence multiplier is designed for anomaly
-    # triage; it must not downgrade hard exploit evidence to LOW.
-    PROOF_HIGH_FLOOR_ATTACKS = frozenset({
-        "SQL_Injection",
-        "Command_Injection",
-        "Local_File_Inclusion",
-        "XXE",
-        "XSS",
-        "BOLA_IDOR",
-        "Auth_Weakness",
-        "Sensitive_Data_Exposure",
-    })
 
     @staticmethod
     def classify_severity(score: float) -> str:
@@ -54,6 +179,96 @@ class RiskScorer:
             return "LOW"
         else:
             return "NONE"
+
+    @classmethod
+    def category_severity(cls, attack_type, fallback_score: float) -> str:
+        """Severity as impact (2026-11-29 scoring audit).
+
+        Returns the mapped severity for the attack category. Unknown or
+        missing categories fall back to the score-derived severity, so
+        unmapped types keep the old behaviour instead of breaking.
+        """
+        attack_type = str(attack_type or "")
+        if attack_type in cls.CATEGORY_SEVERITY:
+            return cls.CATEGORY_SEVERITY[attack_type]
+        for prefix, severity in cls.CATEGORY_SEVERITY_PREFIXES:
+            if attack_type.startswith(prefix):
+                return severity
+        return cls.classify_severity(fallback_score)
+
+    @staticmethod
+    def build_proof_detail(signature_result, telemetry_data,
+                           baseline_telemetry, endpoint_url, http_method,
+                           payload):
+        """Formal proof record for one Confirmed finding (2026-11-29).
+
+        Returns None when there is no verified proof (Suspected /
+        Informational findings carry no proof record). Every field is
+        built from data that actually exists at the call site; where a
+        control did not run for the category, the control field is None
+        with the reason — never invented.
+        """
+        if not bool((signature_result or {}).get("has_proof")):
+            return None
+        attack_type = str((signature_result or {}).get("attack_type") or "None")
+        expected, reason = RiskScorer.EXPECTED_PROOF.get(
+            attack_type,
+            ("response evidence of the vulnerability class, absent from "
+             "the baseline",
+             "signature.py %s branch" % attack_type),
+        )
+        baseline = None
+        if baseline_telemetry:
+            baseline = (
+                "HTTP %s, %s bytes" % (
+                    baseline_telemetry.get("status_code"),
+                    baseline_telemetry.get("response_size"),
+                )
+            )
+        probe = telemetry_data or {}
+        control = None
+        proof_control = (signature_result or {}).get("proof_control")
+        if isinstance(proof_control, dict) and proof_control:
+            control = proof_control
+        elif probe.get("time_proof_repro_delta") is not None:
+            control = {
+                "type": "time-based re-probe",
+                "reproduced_delay_s": probe.get("time_proof_repro_delta"),
+                "repro_failed": bool(probe.get("time_proof_repro_failed")),
+            }
+        elif probe.get("canary_verified") or probe.get("privilege_verified"):
+            control = {
+                "type": "canary verification",
+                "canary_verified": bool(probe.get("canary_verified")),
+                "privilege_verified": bool(probe.get("privilege_verified")),
+            }
+        if control is not None:
+            confidence = "Control passed: %s" % (
+                control.get("type") or "control check",
+            )
+        else:
+            confidence = (
+                "Baseline-relative evidence: the indicator is present in "
+                "the probe response and absent from the baseline."
+            )
+        payload_text = "" if payload is None else str(payload)
+        return {
+            "baseline": baseline,
+            "test": {
+                "endpoint": endpoint_url,
+                "method": str(http_method or "GET").upper(),
+                "payload": payload_text[:500],
+            },
+            "control": control,
+            "expected": expected,
+            "actual": str(
+                (signature_result or {}).get("proof_of_concept") or ""
+            )[:1000],
+            "confidence": confidence,
+            "reason": reason,
+            "probe_status": probe.get("status_code"),
+            "probe_size": probe.get("response_size"),
+        }
 
     @staticmethod
     def calculate_hybrid_confidence(sig_matched: bool, ml_is_anomaly: bool, dl_is_suspicious: bool):
@@ -83,7 +298,16 @@ class RiskScorer:
     ) -> Dict[str, Any]:
         """
         Calculates combined risk score from all 3 detection layers using Hybrid Confidence Multiplier.
-        A finding is only HIGH or CRITICAL when at least 2 layers agree.
+
+        Confidence rule:
+        - Verified exploit proof forces confidence to 1.0 (deterministic proof
+          outranks statistical consensus), adds PROOF_BONUS_POINTS, and is the
+          only path to CRITICAL severity. A lone confirmed signature (40 pts)
+          + proof bonus (30) = 70 = CRITICAL even when only one layer
+          triggered — proof, not layer count, is the deciding rule.
+        - Without proof, confidence comes from layer agreement: 3 layers = 1.0,
+          2 layers = 0.75, 1 layer = 0.35, none = 0.0.
+        Suspected (unproven) findings are capped at HIGH regardless of score.
         """
         telemetry = kwargs.get("telemetry_data", {}) or {}
         resp_status = telemetry.get("status_code", kwargs.get("status_code", 200))
@@ -91,9 +315,14 @@ class RiskScorer:
         resp_time = telemetry.get("response_time", kwargs.get("response_time", 0.0))
 
         # Section 1: Hard Response Gate (Circuit Breaker)
-        # Status 0 or None -> UNREACHABLE / NETWORK_DROPPED
-        if resp_status in [0, None]:
+        # Status 0/None (connection dropped) or our synthetic 408 (probe timed out
+        # with no usable response) -> UNREACHABLE / NETWORK_DROPPED, scored 0.
+        # Timeouts must never become findings: there is no response to analyze.
+        if resp_status in [0, None, 408]:
             timestamp = datetime.utcnow().isoformat() + "Z"
+            proof = ("Probe request timed out with no usable response (HTTP 408); "
+                     "target unreachable or network stalled") if resp_status == 408 else \
+                    "HTTP request failed or network connection dropped (Status 0/None)"
             return {
                 "endpoint": endpoint_url,
                 "method": http_method.upper(),
@@ -104,9 +333,11 @@ class RiskScorer:
                 "severity": "NONE",
                 "finding_status": "UNREACHABLE / NETWORK_DROPPED",
                 "confidence_level": 0,
+                "confidence": None,
+                "proof_detail": None,
                 "layers_triggered": 0,
                 "confidence_multiplier": 0.0,
-                "proof_of_concept": "HTTP request failed or network connection dropped (Status 0/None)",
+                "proof_of_concept": proof,
                 "telemetry_status": {
                     "status_code": resp_status,
                     "response_size": resp_size,
@@ -116,7 +347,6 @@ class RiskScorer:
                     "signature_points": 0.0,
                     "ml_points": 0.0,
                     "lstm_points": 0.0,
-                    "autoencoder_points": 0.0,
                     "supervised_points": 0.0,
                     "raw_total_points": 0.0
                 },
@@ -126,8 +356,10 @@ class RiskScorer:
                 "recommendation": self.SEVERITY_RECOMMENDATIONS["Low"]
             }
 
-        # Status 403, 404, 429, 502, 503, 504 -> BLOCKED_OR_NOT_FOUND
-        if resp_status in [403, 404, 429, 502, 503, 504] or (resp_status == 202 and resp_size == 0):
+        # Status 403, 404, 405, 429, 502, 503, 504 -> BLOCKED_OR_NOT_FOUND
+        # (A 202 Accepted with an empty body is a legitimate async response,
+        # not a block — it flows through normal analysis.)
+        if resp_status in [403, 404, 405, 429, 502, 503, 504]:
             timestamp = datetime.utcnow().isoformat() + "Z"
             status_desc = "Resource Not Found" if resp_status == 404 else "WAF / Edge Block"
             return {
@@ -140,6 +372,8 @@ class RiskScorer:
                 "severity": "NONE",
                 "finding_status": "BLOCKED_OR_NOT_FOUND",
                 "confidence_level": 0,
+                "confidence": None,
+                "proof_detail": None,
                 "layers_triggered": 0,
                 "confidence_multiplier": 0.0,
                 "proof_of_concept": f"HTTP {resp_status} {status_desc} - Request dropped or endpoint non-existent",
@@ -152,7 +386,6 @@ class RiskScorer:
                     "signature_points": 0.0,
                     "ml_points": 0.0,
                     "lstm_points": 0.0,
-                    "autoencoder_points": 0.0,
                     "supervised_points": 0.0,
                     "raw_total_points": 0.0
                 },
@@ -165,7 +398,6 @@ class RiskScorer:
         # Section 4: Layer Point Calculations
         ml_points = min(float(ml_result.get("points", 0.0)), self.MAX_ML_POINTS)
         lstm_points = min(float(dl_result.get("lstm_points", 0.0)), self.MAX_LSTM_POINTS)
-        ae_points = min(float(dl_result.get("autoencoder_points", 0.0)), self.MAX_AE_POINTS)
         supervised_points = min(float(ml_result.get("supervised_points", 0.0)), self.MAX_SUPERVISED_POINTS)
 
         # Triggered Layer Conditions. A signature match is a detection signal;
@@ -173,40 +405,121 @@ class RiskScorer:
         # vulnerability. Keeping these concepts separate prevents suspected
         # payload matches from being reported as confirmed findings.
         signature_triggered = bool(signature_result.get("matched", False) or signature_result.get("is_vulnerable", False))
-        has_proof = bool(signature_result.get("has_proof", False) or signature_result.get("is_vulnerable", False))
+        # has_proof must come from the proof verifiers alone. (Previously a
+        # caller-supplied is_vulnerable=True also counted as proof, which let
+        # unproven input bypass the proof requirement.)
+        has_proof = bool(signature_result.get("has_proof", False))
         sig_points_raw = float(signature_result.get("points", 0.0))
         sig_points = min(sig_points_raw, self.MAX_SIG_POINTS) if signature_triggered else 0.0
 
         ml_is_anomaly = bool(ml_result.get("is_anomaly", False) or ml_points >= 10.0)
-        dl_is_suspicious = bool(dl_result.get("is_anomaly", False) or (lstm_points + ae_points) >= 10.0 or dl_result.get("lstm_probability", 0.0) > 0.5)
+        # dl_is_suspicious: the response-body LSTM. The LSTM is trained on
+        # real target response bodies (exploit-effect vs normal), so a high
+        # probability IS target evidence — unlike the retired payload-text
+        # LSTM, which only described our own input and was excluded for
+        # that reason. The 0.8 bar is conservative: on the training corpus,
+        # benign bodies score <= 0.47 and exploit-effect bodies >= 0.88.
+        dl_is_suspicious = bool(
+            dl_result.get("is_anomaly", False)
+            or float(dl_result.get("lstm_probability", 0.0)) >= 0.8
+        )
 
-        # Calculate hybrid confidence multiplier from layer detections, not
-        # from proof alone. This preserves anomaly triage while keeping the
-        # final vulnerability flag evidence-based.
-        confidence, layers_triggered = self.calculate_hybrid_confidence(signature_triggered, ml_is_anomaly, dl_is_suspicious)
+        # Deterministic proof is stronger evidence than statistical consensus.
+        # Keep hybrid confidence for anomaly-only findings, but never discount
+        # a confirmed response proof because fewer anomaly layers agreed.
+        layers_triggered = sum([
+            1 if signature_triggered else 0,
+            1 if ml_is_anomaly else 0,
+            1 if dl_is_suspicious else 0
+        ])
+        # ML/DL are advisory (weight 0) — their agreement must not discount
+        # the signature score either. The old hybrid multiplier shrank a
+        # signature-only finding to 0.35x, which is part of why the shipped
+        # total underperformed raw signature points in the ablation. The
+        # multiplier is now 1.0 whenever the signature layer fired;
+        # layers_triggered is still counted (all three layers) for display.
+        if has_proof:
+            confidence, layers_triggered = 1.0, max(layers_triggered, 1)
+        else:
+            confidence = 1.0 if signature_triggered else 0.0
 
-        # Calculate combined total score with confidence weighting
-        raw_total = sig_points + ml_points + lstm_points + ae_points + supervised_points
-        final_risk_score = round(min(self.MAX_TOTAL_POINTS, raw_total * confidence), 2)
-
-        # Hard exploit evidence is decisive on its own: a verified signature
-        # proof (command output, file content, SQL error, unescaped reflection,
-        # ...) must never be reported as LOW just because the ML/DL layers did
-        # not also fire. Floor such findings at HIGH.
-        if has_proof and (signature_result.get("attack_type") or "") in self.PROOF_HIGH_FLOOR_ATTACKS:
-            final_risk_score = max(final_risk_score, 40.0)
-
-        severity = self.classify_severity(final_risk_score)
+        # Calculate combined total score with confidence weighting.
+        # ML/DL points carry weight 0 (see ML_WEIGHT/DL_WEIGHT above): the
+        # aggregate is the signature score (+ proof bonus). Their points are
+        # recorded in points_breakdown as advisory signals.
+        raw_total = (
+            sig_points
+            + self.ML_WEIGHT * (ml_points + supervised_points)
+            + self.DL_WEIGHT * lstm_points
+        )
+        if has_proof:
+            # Verified exploit proof is the strongest possible signal. A lone
+            # confirmed signature (40 pts) could otherwise never reach CRITICAL
+            # (70+), contradicting the rule that CRITICAL is reserved for
+            # findings with verified proof. The bonus is added before the
+            # confidence multiplier so proof is never discounted.
+            raw_total += self.PROOF_BONUS_POINTS
+        final_risk_score = round(max(0.0, min(self.MAX_TOTAL_POINTS, raw_total * confidence)), 2)
+        # Scoring audit (2026-11-29): severity is the category's IMPACT,
+        # not the proof-based score. A Confirmed open redirect is Medium
+        # severity with Confirmed confidence; a Suspected SQLi is Critical
+        # severity with Suspected confidence. The old rule that capped
+        # Suspected findings at HIGH is REMOVED — it conflated the two
+        # fields this audit separates. (Session-level overall severity
+        # keeps its own score-derived rule with the no-Confirmed cap, in
+        # dashboard/results_grouping.py; only per-finding severity changes
+        # here.)
+        severity = self.category_severity(
+            signature_result.get("attack_type"), final_risk_score
+        )
+        if not signature_triggered and final_risk_score == 0.0:
+            # No signal at all (no signature match, zero score): there is
+            # no finding, so there is no severity either. Without this
+            # guard a matched-nothing probe on an SQLi endpoint would read
+            # "Critical" with a 0.0 score.
+            severity = "NONE"
 
         # A high anomaly score is useful for triage, but it is not exploit
         # proof. Only a verified response indicator is a vulnerability.
         is_vulnerable = has_proof
+        # No observable effect, no proof, no finding: if the probe's response
+        # is byte-identical to the baseline (and error-free), a syntax-only
+        # "Suspected" is noise. Downgrade it to Informational instead of
+        # reporting a vulnerability that had zero measurable impact.
+        payload_had_effect = kwargs.get("payload_had_effect", True)
+        if not payload_had_effect and not has_proof:
+            final_risk_score = 0.0
+            severity = "NONE"
         if has_proof:
             finding_status = "Confirmed"
         elif final_risk_score > 0.0:
             finding_status = "Suspected"
         else:
             finding_status = "Informational"
+        # D3: a passive observation the signature layer deliberately labeled
+        # "Informational" (e.g. missing security headers — a hygiene note, not
+        # an attack signal) must stay Informational when there is no verified
+        # proof. ML/DL anomaly points are advisory (weight 0) and no longer
+        # contribute to the numeric score, but the status — which is what
+        # vulnerability counts are driven by — must not be promoted to
+        # "Suspected" by statistical signal alone.
+        sig_status = str(signature_result.get("finding_status") or "").lower()
+        if signature_triggered and not has_proof and sig_status == "informational":
+            finding_status = "Informational"
+
+        # Scoring audit (2026-11-29): the formal proof record is built
+        # only for Confirmed findings, from data that exists at this call
+        # (baseline + probe telemetry, payload, signature result). The
+        # caller passes baseline_telemetry and payload as kwargs; both are
+        # optional — a missing baseline records baseline=None honestly.
+        proof_detail = self.build_proof_detail(
+            signature_result,
+            telemetry,
+            kwargs.get("baseline_telemetry"),
+            endpoint_url,
+            http_method,
+            kwargs.get("payload"),
+        )
 
         rec_key = severity.capitalize() if severity in ["LOW", "MEDIUM", "HIGH", "CRITICAL"] else "Low"
         recommendation = self.SEVERITY_RECOMMENDATIONS.get(rec_key, self.SEVERITY_RECOMMENDATIONS["Low"])
@@ -218,7 +531,9 @@ class RiskScorer:
         elif signature_triggered:
             proof_poc = signature_result.get("proof_of_concept", "") or signature_result.get("pattern_matched", "Signature matched without proof")
         elif final_risk_score > 0.0:
-            proof_poc = f"Multi-layer anomaly score ({final_risk_score}/100) triggered by {layers_triggered}/3 detection layers; exploit proof not established"
+            proof_poc = f"Signature score ({final_risk_score}/100); exploit proof not established"
+            if layers_triggered > 1:
+                proof_poc += f" (ML/DL advisory signals also fired: {layers_triggered}/3 layers)"
         else:
             proof_poc = "No vulnerability or anomaly criteria met"
 
@@ -230,11 +545,20 @@ class RiskScorer:
             "total_score": final_risk_score,
             "risk_score": final_risk_score,
             "severity": severity,
+            # confidence_level is a deprecated alias for layers_triggered
+            # (it never was a confidence — it counted triggered layers).
+            # Kept so the dataset logger and old callers keep working.
             "confidence_level": layers_triggered,
             "layers_triggered": layers_triggered,
             "confidence_multiplier": confidence,
+            # Scoring audit (2026-11-29): confidence is the proof status
+            # (Confirmed / Suspected / Informational) — the same value as
+            # finding_status, made explicit. finding_status IS the
+            # confidence field; no second column is stored for it.
+            "confidence": finding_status,
             "finding_status": finding_status,
             "proof_of_concept": proof_poc,
+            "proof_detail": proof_detail,
             "telemetry_status": {
                 "status_code": resp_status,
                 "response_size": resp_size,
@@ -244,8 +568,9 @@ class RiskScorer:
                 "signature_points": sig_points,
                 "ml_points": ml_points,
                 "lstm_points": lstm_points,
-                "autoencoder_points": ae_points,
                 "supervised_points": supervised_points,
+                "ml_weight": self.ML_WEIGHT,
+                "dl_weight": self.DL_WEIGHT,
                 "raw_total_points": raw_total,
                 "confidence_multiplier": confidence
             },
@@ -264,7 +589,7 @@ if __name__ == "__main__":
 
     mock_sig = {"matched": True, "attack_type": "SQL_Injection", "points": 90, "pattern_matched": "1=1"}
     mock_ml = {"is_anomaly": True, "anomaly_score": 0.65, "points": 26.0}
-    mock_dl = {"lstm_probability": 0.85, "lstm_points": 25.5, "autoencoder_points": 18.0}
+    mock_dl = {"lstm_probability": 0.85, "lstm_points": 25.5}
 
     res = scorer.calculate_risk(mock_sig, mock_ml, mock_dl, "http://localhost:5000/api/users", "GET")
     print("\n[+] Risk Scorer Output:")

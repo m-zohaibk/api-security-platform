@@ -9,6 +9,7 @@ scanner.log
 __pycache__/
 *.py[cod]
 *$py.class
+.pytest_cache/
 
 # Virtual Environments
 venv/
@@ -23,8 +24,11 @@ database/*.db
 *.sqlite3
 *.db
 
-# Machine Learning & Deep Learning Model Artifacts
-models/
+# Machine Learning & Deep Learning Model Weights
+models/*.pkl
+models/*.pt
+models/*.pth
+ml_artifacts/
 *.pkl
 *.pt
 
@@ -34,18 +38,23 @@ datasets/processed/
 datasets/self_generated/
 datasets/evaluation_results.json
 
+# Dataset logs (raw baseline/probe responses — may contain secrets; never commit)
+dataset-logs/
+dataset-session-*.jsonl
+
 # Generated Export Reports
 reports/*.pdf
 reports/*.json
 reports/*.html
 reports/*.sarif
+scan_reports/
 
 # IDE / Editor Files
 .vscode/
 .idea/
 .DS_Store
 
-# Local security-test session artifacts (keep source tests and regression fixtures tracked)
+# Local security-test session artifacts
 tests/*_manual_*.json
 tests/*_manual_*.py
 tests/*_results.json
@@ -57,3 +66,22 @@ tests/target_selection_*.md
 tests/real_target_validation.md
 tests/manual_dvwa_xss_*
 tests/*_landing.html
+ml_artifacts/*_backup*/
+*.db
+*.sqlite3
+.pytest_cache/
+__pycache__/
+
+# Packaging caches (folded in from the repo-root .gitignore)
+*.egg-info/
+.cache/
+
+# Dataset logs (raw baseline/probe responses — may contain secrets; never commit)
+dataset-logs/
+dataset-session-*.jsonl
+
+# Trained model artifacts ARE part of the shipped scanner (Layers 2/3
+# need them out of the box); keep them tracked like the source repo does.
+!models/*.pkl
+!models/*.pt
+!models/*.json

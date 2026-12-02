@@ -25,7 +25,8 @@ class PDFReportGenerator:
         self.output_dir = Path(output_dir) if output_dir else Path(REPORTS_DIR)
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
-    def generate(self, session_data: Dict[str, Any], findings: List[Dict[str, Any]]) -> str:
+    def generate(self, session_data: Dict[str, Any], findings: List[Dict[str, Any]],
+                 top_risks: List[Dict[str, Any]] = None) -> str:
         session_id = session_data.get("id", 1)
         file_path = self.output_dir / f"scan_report_{session_id}.pdf"
 
@@ -97,16 +98,38 @@ class PDFReportGenerator:
         exec_summary_text = (
             f"This inspection report summarizes telemetry security findings for <b>{session_data.get('target_url')}</b>. "
             f"The scanner evaluated target endpoints across three independent detection layers: "
-            f"Layer 1 (Signature Rules), Layer 2 (Isolation Forest ML Anomaly), and Layer 3 (PyTorch LSTM + Autoencoder DL). "
+            f"Layer 1 (Signature Rules), Layer 2 (Isolation Forest ML Anomaly), and Layer 3 (PyTorch LSTM DL). "
             f"Overall risk severity is assessed as <b>{session_data.get('overall_severity')}</b> with a composite score of <b>{session_data.get('overall_risk_score')}/100</b>."
         )
         story.append(Paragraph(exec_summary_text, body_style))
         story.append(Spacer(1, 15))
 
-        # Findings Detail Table
-        story.append(Paragraph("Vulnerability & Anomaly Findings", h2_style))
+        # Top Risks (page 1) — grouped, deduplicated, highest score first
+        if top_risks:
+            from xml.sax.saxutils import escape as _xml_escape
+            story.append(Paragraph("Top Risks", h2_style))
+            for i, g in enumerate(top_risks, 1):
+                vuln_names = ", ".join(
+                    f"{v['attack_type']} ({v['severity']}"
+                    + (f", {v['evidence_count']} samples" if v.get("evidence_count", 1) > 1 else "")
+                    + ")"
+                    for v in g.get("vulns", []))
+                fix = g.get("fix_first") or ""
+                story.append(Paragraph(
+                    f"<b>{i}. {_xml_escape(str(g.get('method', '')))} "
+                    f"{_xml_escape(str(g.get('path', '')))}</b> "
+                    f"— {_xml_escape(str(g.get('severity', '')))} / "
+                    f"{_xml_escape(str(g.get('finding_status', '')))} "
+                    f"(score {round(g.get('score', 0), 1)})<br/>"
+                    f"Vulnerabilities: {_xml_escape(vuln_names)}<br/>"
+                    f"<i>Fix first: {_xml_escape(fix)}</i>",
+                    body_style))
+                story.append(Spacer(1, 8))
+
+        # Findings Detail Table (appendix)
+        story.append(Paragraph("Appendix: Full Findings Detail", h2_style))
         
-        table_headers = ["Endpoint", "Attack Type", "Severity", "Score", "Recommendation"]
+        table_headers = ["Endpoint", "Attack Type", "Severity", "Confidence", "Score", "Recommendation"]
         table_rows = [[Paragraph(f"<b>{h}</b>", body_style) for h in table_headers]]
 
         for f in findings:
@@ -115,15 +138,16 @@ class PDFReportGenerator:
                 Paragraph(str(ep_url), body_style),
                 Paragraph(str(f.get("attack_type", "None")), body_style),
                 Paragraph(str(f.get("severity", "Low")), body_style),
+                Paragraph(str(f.get("finding_status", "Informational")), body_style),
                 Paragraph(str(f.get("risk_score", 0.0)), body_style),
                 Paragraph(str(f.get("recommendation", "N/A")), body_style)
             ]
             table_rows.append(row)
 
         if len(table_rows) == 1:
-            table_rows.append([Paragraph("No vulnerabilities or anomalies flagged.", body_style)] + [Paragraph("", body_style)]*4)
+            table_rows.append([Paragraph("No vulnerabilities or anomalies flagged.", body_style)] + [Paragraph("", body_style)]*5)
 
-        findings_table = Table(table_rows, colWidths=[120, 90, 60, 50, 220])
+        findings_table = Table(table_rows, colWidths=[110, 80, 55, 65, 45, 185])
         findings_table.setStyle(TableStyle([
             ('BACKGROUND', (0,0), (-1,0), colors.HexColor('#e2e8f0')),
             ('GRID', (0,0), (-1,-1), 0.5, colors.HexColor('#cbd5e1')),
@@ -138,7 +162,7 @@ class PDFReportGenerator:
         methodology_text = (
             "1. <b>Layer 1 (Signature Engine):</b> Performs deterministic regex matching on URLs, parameters, headers, and responses.<br/>"
             "2. <b>Layer 2 (Machine Learning):</b> Analyzes the defined HTTP telemetry feature schema (17 features) using an Isolation Forest model trained on HTTP CSIC datasets.<br/>"
-            "3. <b>Layer 3 (Deep Learning):</b> Combines character-level LSTM sequence classification with PyTorch Autoencoder feature reconstruction error benchmarking."
+            "3. <b>Layer 3 (Deep Learning):</b> Character-level LSTM sequence classification of target response bodies."
         )
         story.append(Paragraph(methodology_text, body_style))
 

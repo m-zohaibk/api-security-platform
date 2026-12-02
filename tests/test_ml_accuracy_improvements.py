@@ -2,7 +2,7 @@ import numpy as np
 
 from detection.ml_model import MLAnomalyDetector
 from detection.risk_scorer import RiskScorer
-from training.telemetry_schema import build_telemetry_record, label_from_result
+from ml_pipeline.telemetry_schema import build_telemetry_record, label_from_result
 
 
 def test_telemetry_label_requires_proof_for_confirmation():
@@ -63,7 +63,7 @@ def test_ranker_signal_cannot_confirm_without_signature_proof():
             "supervised_probability": 1.0,
             "supervised_points": 10.0,
         },
-        dl_result={"lstm_points": 0, "autoencoder_points": 0},
+        dl_result={"lstm_points": 0},
         endpoint_url="http://example.test/login",
         http_method="POST",
         telemetry_data={"status_code": 200, "response_size": 100, "response_time": 0.1},

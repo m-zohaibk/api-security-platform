@@ -17,6 +17,15 @@
             <nav class="nav-links">
                 <a href="{{ url_for('dashboard.index') }}">Home</a>
                 <a href="{{ url_for('dashboard.history') }}">History</a>
+                {% if auth_enabled %}
+                    {% if is_authenticated %}
+                        <span class="nav-user" title="Signed in">👤 {{ current_username or 'user' }}</span>
+                        <a href="{{ url_for('dashboard.logout') }}">Logout</a>
+                    {% else %}
+                        <a href="{{ url_for('dashboard.login') }}">Login</a>
+                        <a href="{{ url_for('dashboard.signup') }}">Sign up</a>
+                    {% endif %}
+                {% endif %}
             </nav>
         </header>
 
@@ -43,7 +52,7 @@
         </div>
 
         <footer>
-            <p>&copy; 2026 API Security Platform | Multi-Layer Telemetry & Anomaly Analysis</p>
+            <p>&copy; 2026 API Security Platform | Multi-Layer Telemetry & Anomaly Analysis | <span class="app-version" title="Running commit/version">build {{ app_version }}</span></p>
         </footer>
     </div>
     <script src="{{ url_for('static', filename='js/dashboard.js') }}"></script>

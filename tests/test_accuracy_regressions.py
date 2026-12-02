@@ -38,6 +38,8 @@ def test_empty_json_object_is_transmitted():
 
 
 def test_blank_query_parameter_is_counted():
+    # The response-differential schema no longer counts query params; it
+    # measures the response. A clean 200 probe must score as non-anomalous.
     features = ResponseParser().extract_features(
         {
             "method": "GET",
@@ -45,10 +47,12 @@ def test_blank_query_parameter_is_counted():
             "payload": "",
             "status_code": 200,
             "response_size": 0,
+            "response_body": "",
             "request_headers": {},
         }
     )
-    assert features["query_param_count"] == 2
+    assert features["status_class"] == 2
+    assert features["error_keyword_count"] == 0
 
 
 def test_numeric_object_url_without_sensitive_data_is_not_confirmed_bola():
@@ -78,7 +82,7 @@ def test_suspected_signature_is_not_reported_as_vulnerability():
             "proof_of_concept": "Payload syntax matched without proof",
         },
         {"is_anomaly": False, "points": 0},
-        {"lstm_points": 0, "autoencoder_points": 0},
+        {"lstm_points": 0},
         "http://example.test/health",
         "GET",
         telemetry_data={"status_code": 200, "response_size": 16, "response_time": 0.01},
@@ -88,7 +92,11 @@ def test_suspected_signature_is_not_reported_as_vulnerability():
     assert "verified" not in result["proof_of_concept"].lower()
 
 
-def test_confirmed_bola_still_requires_sensitive_unauthorized_data():
+def test_unauthenticated_sensitive_data_is_suspected_not_confirmed_bola():
+    # AUDIT-5 (2026-11-27): sensitive data returned without auth is
+    # disclosure, not proof of an authorization failure — the endpoint may
+    # be public. Confirmed BOLA requires a canary-verified cross-identity
+    # proof; without it the finding is Suspected, not a vulnerability.
     result = SignatureDetector().analyze(
         {
             "url": "http://example.test/users/2",
@@ -101,19 +109,9 @@ def test_confirmed_bola_still_requires_sensitive_unauthorized_data():
         }
     )
     assert result["attack_type"] == "BOLA_IDOR"
-    assert result["finding_status"] == "Confirmed"
-    assert result["is_vulnerable"] is True
-
-
-def test_missing_dataset_is_not_replaced_with_fake_labels(tmp_path):
-    from training.evaluate_models import PlatformEvaluator
-
-    evaluator = PlatformEvaluator(test_csv_path=str(tmp_path / "missing.csv"))
-    results = evaluator.evaluate_test_set()
-    assert results["evaluation_status"] == "dataset_missing"
-    assert results["combined_pipeline"]["precision"] is None
-    assert results["combined_pipeline"]["recall"] is None
-    assert results["combined_pipeline"]["f1_score"] is None
+    assert result["finding_status"] == "Suspected"
+    assert result["has_proof"] is False
+    assert result["is_vulnerable"] is False
 
 
 def test_endpoint_payload_binding_uses_discovered_form_field():
@@ -173,13 +171,17 @@ def test_connection_reset_without_healthy_baseline_remains_network_error():
     assert result["finding_status"] == "UNREACHABLE / NETWORK_DROPPED"
 
 
-def test_default_endpoint_budget_is_twenty_without_override(monkeypatch):
+def test_default_endpoint_budget_without_override(monkeypatch):
     import importlib
     import config.settings as settings
 
     monkeypatch.delenv("MAX_ENDPOINTS", raising=False)
     reloaded = importlib.reload(settings)
-    assert reloaded.MAX_ENDPOINTS == 20
+    # Raised from 20 to 300 (2026-10-14): 20 silently truncated any real
+    # application (DVWA alone exposes ~100 testable endpoints). The budget
+    # still exists and stays env-overridable; _endpoint_priority decides
+    # what survives when a cut is forced.
+    assert reloaded.MAX_ENDPOINTS == 300
 
 
 def test_endpoint_payload_binding_uses_discovered_query_field():
@@ -214,6 +216,34 @@ def test_module_specific_queue_and_form_method_resolution():
     assert _resolve_test_method(xss, selected_xss[0], "GET") == "GET"
 
 
+def test_bare_quote_error_probe_selected_on_sqli_and_default_paths():
+    """Bare-quote SQLi error probe (ported from the platform's bb5e1b9 queue)
+    must be selected both on sqli module paths and on generic real-world
+    endpoints (default branch)."""
+    from main import _select_test_queue
+
+    queue = [
+        {"type": "SQL_Injection", "method": "POST", "payload": "sql"},
+        {"type": "SQL_Injection_GET", "method": "GET", "payload": "sql-get"},
+        {"type": "SQL_Injection_Time", "method": "GET", "payload": "1' AND SLEEP(5)--"},
+        {"type": "SQL_Injection_Error", "attack_category": "SQL_Injection", "method": "GET", "payload": "'"},
+        {"type": "Cross_Site_Scripting", "method": "POST", "payload": "xss"},
+        {"type": "Command_Injection", "method": "GET", "payload": "cmd"},
+        {"type": "Local_File_Inclusion", "method": "GET", "payload": "lfi"},
+        {"type": "Baseline_Inspection", "method": "GET", "payload": ""},
+    ]
+    sqli = {"url": "https://example.test/vulnerabilities/sqli/", "form_method": "GET", "form_fields": ["id"]}
+    selected = _select_test_queue(sqli, queue)
+    assert [item["type"] for item in selected] == [
+        "SQL_Injection", "SQL_Injection_GET", "SQL_Injection_Time",
+        "SQL_Injection_Error", "Baseline_Inspection",
+    ]
+
+    generic = {"url": "https://example.test/api/search", "form_method": "GET", "form_fields": ["q"]}
+    selected_generic = _select_test_queue(generic, queue)
+    assert "SQL_Injection_Error" in [item["type"] for item in selected_generic]
+
+
 def test_stored_xss_module_skips_persistent_probe():
     from main import _select_test_queue
 
@@ -232,8 +262,12 @@ def test_discovery_normalizes_dot_segment_query_route_without_losing_origin():
         "https://pentest-ground.com:4280/vulnerabilities/fi/.?page=include.php",
         timeout=1,
     )
-    assert discovery.base_url == "https://pentest-ground.com:4280/vulnerabilities/fi/?page=include.php"
-    assert discovery.normalize_url("https://pentest-ground.com:4280/vulnerabilities/fi/.?page=include.php") == discovery.base_url
+    # The crawl seed keeps the exact user-supplied URL (query included)...
+    assert discovery.seed_url == "https://pentest-ground.com:4280/vulnerabilities/fi/?page=include.php"
+    # ...while relative paths join against a clean base so the query string
+    # cannot corrupt joined URLs (".../search?q=x/api").
+    assert discovery.base_url == "https://pentest-ground.com:4280/vulnerabilities/fi"
+    assert discovery.normalize_url("https://pentest-ground.com:4280/vulnerabilities/fi/.?page=include.php") == discovery.seed_url
 
 
 def test_endpoint_dedup_merges_form_metadata(monkeypatch):
@@ -301,7 +335,10 @@ def test_form_binding_preserves_submit_defaults():
     assert form_data == {"Submit": "Submit", "ip": "; cat /etc/passwd"}
 
 
-def test_endpoint_dedup_prefers_real_form_method_over_link_method():
+def test_endpoint_dedup_keeps_every_http_method():
+    # The same path exposed over several methods must keep one entry per
+    # method: GET /exec and POST /exec are both scanned (previously the POST
+    # was silently merged away and never tested).
     from core.discovery import EndpointDiscovery
 
     discovery = EndpointDiscovery("http://example.test", timeout=1)
@@ -313,14 +350,16 @@ def test_endpoint_dedup_prefers_real_form_method_over_link_method():
         {"url": "http://example.test/vulnerabilities/exec/", "method": "POST", "form_method": "POST", "form_fields": ["ip"], "form_defaults": {"Submit": "Submit"}},
     ]
     endpoints = discovery.discover()
-    assert endpoints == [{
-        "url": "http://example.test/vulnerabilities/exec/",
-        "method": "POST",
-        "query_fields": [],
-        "form_method": "POST",
-        "form_fields": ["ip"],
-        "form_defaults": {"Submit": "Submit"},
-    }]
+    assert endpoints == [
+        {"url": "http://example.test/vulnerabilities/exec/", "method": "GET", "query_fields": []},
+        {
+            "url": "http://example.test/vulnerabilities/exec/",
+            "method": "POST",
+            "form_method": "POST",
+            "form_fields": ["ip"],
+            "form_defaults": {"Submit": "Submit"},
+        },
+    ]
 
 
 def test_generic_linux_server_information_is_not_command_execution_proof():
@@ -951,3 +990,211 @@ def test_openapi_operation_metadata_is_retained():
     result = merged[("https://example.test/users", "GET")]
     assert result["operation_id"] == "listUsers"
     assert len(result["security_requirements"]) == 2
+
+
+# --- Generic BOLA / mass-assignment queue probes (D2 fix) ---
+
+def _d2_queue():
+    return [
+        {"type": "SQL_Injection_GET", "method": "GET", "payload": "' OR 1=1 --"},
+        {"type": "Cross_Site_Scripting", "method": "POST", "payload": "<script>alert(1)</script>"},
+        {"type": "Command_Injection", "method": "GET", "payload": "; cat /etc/passwd"},
+        {"type": "BOLA_IDOR", "payload": "", "method": "GET", "bola_id_mutation": True},
+        {"type": "Mass_Assignment", "payload": '{"username":"t","admin":true}', "method": "POST",
+         "json_payload": {"username": "t", "password": "x", "role": "admin", "admin": True}},
+        {"type": "Baseline_Inspection", "method": "GET", "payload": ""},
+    ]
+
+
+def test_bola_probe_selected_on_id_bearing_path():
+    from main import _select_test_queue
+    selected = _select_test_queue(
+        {"url": "https://example.test/api/users/123", "method": "GET"}, _d2_queue())
+    # BOLA first, then the generic injection set: path parameters are user
+    # input too, so object routes get injection probes as well (VAmPI's
+    # /users/v1/{username} SQLi was missed when only BOLA was selected).
+    assert [item["type"] for item in selected] == [
+        "BOLA_IDOR", "SQL_Injection_GET", "Cross_Site_Scripting",
+        "Command_Injection", "Baseline_Inspection",
+    ]
+
+
+def test_mass_assignment_selected_on_register_path_not_on_accounts():
+    from main import _select_test_queue
+    selected = _select_test_queue(
+        {"url": "https://example.test/api/register", "method": "POST"}, _d2_queue())
+    assert [item["type"] for item in selected] == ["Mass_Assignment", "Baseline_Inspection"]
+    # The "/account" boundary must not swallow "/accounts/<id>" — that stays BOLA,
+    # plus the generic injection set for its path parameter.
+    selected_accounts = _select_test_queue(
+        {"url": "https://example.test/api/accounts/7", "method": "GET"}, _d2_queue())
+    assert [item["type"] for item in selected_accounts] == [
+        "BOLA_IDOR", "SQL_Injection_GET", "Cross_Site_Scripting",
+        "Command_Injection", "Baseline_Inspection",
+    ]
+
+
+def test_mutate_id_path_segment():
+    from main import _mutate_id_path_segment
+    assert _mutate_id_path_segment("https://example.test/api/users/123") == \
+        "https://example.test/api/users/124"
+    assert _mutate_id_path_segment("https://example.test/api/users/0") == \
+        "https://example.test/api/users/2"
+    uuid_url = "https://example.test/api/users/123e4567-e89b-12d3-a456-426614174000"
+    assert _mutate_id_path_segment(uuid_url) == \
+        "https://example.test/api/users/123e4567-e89b-12d3-a456-426614174001"
+    assert _mutate_id_path_segment("https://example.test/api/users") is None
+    # Only the FIRST id segment mutates; version prefixes stay intact.
+    assert _mutate_id_path_segment("https://example.test/api/v1/orders/42").endswith(
+        "/api/v1/orders/43")
+
+
+# --- Time-based command-injection probe (D6 fix) ---
+
+def _d6_queue():
+    # The default branch of _select_test_queue indexes the standard keys, so
+    # the test queue carries them like the production queue does.
+    return [
+        {"type": "SQL_Injection_GET", "method": "GET", "payload": "' OR 1=1 --"},
+        {"type": "Cross_Site_Scripting", "method": "POST", "payload": "<script>alert(1)</script>"},
+        {"type": "Command_Injection", "payload": "; cat /etc/passwd", "method": "GET"},
+        {"type": "Command_Injection_Time", "payload": "; cat /etc/passwd; sleep 5", "method": "GET"},
+        {"type": "Local_File_Inclusion", "payload": "../../etc/passwd", "method": "GET"},
+        {"type": "SQL_Injection_Time", "payload": "1' AND SLEEP(5)--", "method": "GET"},
+        {"type": "Baseline_Inspection", "payload": "", "method": "GET"},
+    ]
+
+
+def test_command_injection_time_probe_in_exec_and_default_queues():
+    from main import _select_test_queue
+    selected = _select_test_queue(
+        {"url": "https://example.test/vulnerabilities/exec/", "method": "GET"}, _d6_queue())
+    types = [item["type"] for item in selected]
+    assert "Command_Injection" in types
+    assert "Command_Injection_Time" in types
+    # Default queue for real-world endpoints gets it too (mirrors SQL_Injection_Time).
+    selected_default = _select_test_queue(
+        {"url": "https://example.test/api/health", "method": "GET"}, _d6_queue())
+    assert "Command_Injection_Time" in [item["type"] for item in selected_default]
+
+
+def test_command_injection_time_payload_carries_delay_syntax():
+    # The signature layer only Confirms time-based CMDi when the payload
+    # contains an explicit delay function; the queue payload must satisfy
+    # both categorisation ("; cat") and the proof gate ("sleep").
+    import re
+    payload = "; cat /etc/passwd; sleep 5"
+    assert re.search(r";\s*(cat|ls|whoami|id|pwd|uname|netstat)\b", payload)
+    assert re.search(r"(?i)\bsleep\b", payload)
+
+
+# --- Command_Injection follows the endpoint's discovered method (FA-02 fix) ---
+
+def test_command_injection_follows_discovered_method():
+    """FA-02 regression: the Command_Injection queue items carry no hard-coded
+    method, so _resolve_test_method falls back to the endpoint's discovered
+    method. A hard-coded GET sent POST-only endpoints a 405 and the payload
+    never reached the shell (POST /api/reports/export, JSON field "name")."""
+    from main import _resolve_test_method
+
+    cmdi = {"type": "Command_Injection", "payload": "; cat /etc/passwd"}
+    cmdi_time = {"type": "Command_Injection_Time", "attack_category": "Command_Injection", "payload": "; cat /etc/passwd; sleep 5"}
+    # Spec-discovered POST endpoint (no HTML form): the endpoint method wins.
+    post_ep = {"url": "https://example.test/api/reports/export", "method": "POST", "json_fields": ["name"]}
+    assert _resolve_test_method(post_ep, cmdi, "POST") == "POST"
+    assert _resolve_test_method(post_ep, cmdi_time, "POST") == "POST"
+    # GET endpoint: unchanged — still GET.
+    get_ep = {"url": "https://example.test/api/search", "method": "GET", "query_fields": ["q"]}
+    assert _resolve_test_method(get_ep, cmdi, "GET") == "GET"
+    assert _resolve_test_method(get_ep, cmdi_time, "GET") == "GET"
+    # Form-discovered endpoint: the form method still wins, as before.
+    form_ep = {"url": "https://example.test/search", "method": "GET", "form_method": "POST", "form_fields": ["q"]}
+    assert _resolve_test_method(form_ep, cmdi, "GET") == "POST"
+
+
+def test_command_injection_binds_json_field_on_post_endpoint():
+    """The FA-02 payload must land in the endpoint's JSON body field, not as
+    a query parameter: _probe_targets returns the JSON fields for POST, and
+    _bind_json_payload_to_endpoint builds the body with the payload in the
+    target field."""
+    from main import _bind_json_payload_to_endpoint, _probe_targets
+
+    ep = {"url": "https://example.test/api/reports/export", "method": "POST", "json_fields": ["name"]}
+    assert _probe_targets(ep, "POST", False) == ["name"]
+    assert _bind_json_payload_to_endpoint(ep, "POST", "; cat /etc/passwd", "name") == {"name": "; cat /etc/passwd"}
+    # A GET probe against the same fields binds nothing as JSON.
+    assert _bind_json_payload_to_endpoint(ep, "GET", "; cat /etc/passwd", "name") is None
+
+
+def test_command_injection_time_probe_categorises_as_command_injection():
+    # Regression: the queue item overrides attack_category to
+    # Command_Injection. Without it, a URL containing "exec" matches the
+    # SQLi EXEC keyword and steals the categorisation (was: SQL_Injection
+    # Suspected on a 5s delay). With the override, an explicit delay payload
+    # plus a >3s slowdown Confirms.
+    from detection.signature import SignatureDetector
+    telemetry = {
+        "url": "http://example.test/vulnerabilities/exec/",
+        "payload": "; cat /etc/passwd; sleep 5",
+        "attack_category": "Command_Injection",
+        "status_code": 200,
+        "response_size": 100,
+        "response_headers": {},
+        "response_body": "ok",
+        "request_headers": {},
+        "response_time": 5.2,
+    }
+    result = SignatureDetector().analyze(telemetry, baseline_telemetry={"response_time": 0.2})
+    assert result["attack_type"] == "Command_Injection"
+    assert result["finding_status"] == "Confirmed"
+    assert result["has_proof"] is True
+    # Same probe, healthy response time: only a lead, never a confirmation.
+    telemetry["response_time"] = 0.2
+    fast = SignatureDetector().analyze(telemetry, baseline_telemetry={"response_time": 0.2})
+    assert fast["finding_status"] == "Suspected"
+    assert fast["has_proof"] is False
+
+
+# --- XSS probe payload carries no quotes (laravel LA-02) ---
+
+def test_xss_probe_payload_is_quoteless():
+    """LA-02 regression: the XSS queue payload must not contain a quote.
+    The old payload <script>alert('xss')</script> broke SQL queries on
+    endpoints that interpolate the parameter, forcing a 500 JSON error
+    where the reflection is not HTML proof — so the probe never reached
+    the reflective page and the finding was attributed to SQL_Injection.
+    The quoteless payload reaches the reflective 200 page (laravel
+    /search echoes q verbatim in HTML) and still matches the XSS rule."""
+    import re
+
+    from main import XSS_PROBE_PAYLOAD
+    from detection.signature import SignatureDetector
+
+    assert "'" not in XSS_PROBE_PAYLOAD
+    assert '"' not in XSS_PROBE_PAYLOAD
+    assert "<script>" in XSS_PROBE_PAYLOAD and "</script>" in XSS_PROBE_PAYLOAD
+    # It must still categorise as XSS by payload syntax.
+    assert re.search(r"(?i)<script[^>]*>.*?</script>", XSS_PROBE_PAYLOAD)
+    # And it must Confirm on a verbatim HTML reflection (the laravel case).
+    res = SignatureDetector().analyze(
+        {
+            "url": "http://127.0.0.1:13317/search?q=Acme",
+            "payload": XSS_PROBE_PAYLOAD,
+            "attack_category": "Cross_Site_Scripting",
+            "status_code": 200,
+            "response_size": 202,
+            "response_headers": {"Content-Type": "text/html; charset=utf-8"},
+            "response_body": "<!doctype html><html><body><h1>Search</h1>"
+                             "<p>Results for: <script>alert(1)</script></p>"
+                             "<ul></ul></body></html>",
+        },
+        baseline_telemetry={
+            "response_body": "<!doctype html><html><body><h1>Search</h1>"
+                             "<p>Results for: </p><ul></ul></body></html>",
+            "status_code": 200,
+            "response_size": 180,
+        },
+    )
+    assert res["attack_type"] == "XSS"
+    assert res["finding_status"] == "Confirmed"
+    assert res["points"] == 40

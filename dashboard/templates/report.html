@@ -1,41 +1,80 @@
-{% extends "base.html" %}
+{% extends "base_app.html" %}
 
-{% block title %}Finding #{{ finding.id if finding else 'N/A' }} - API Security Platform{% endblock %}
+{% block title %}Finding #{{ finding.id if finding else 'N/A' }} — Xploiter{% endblock %}
 
 {% block content %}
 <div class="page-header">
-    <h1>Finding Detail #{{ finding.id if finding else 'N/A' }}</h1>
-    <p>Target Endpoint: <code>{{ finding.endpoint.url if finding and finding.endpoint else 'N/A' }}</code></p>
+    <h1>Finding #{{ finding.id if finding else 'N/A' }}</h1>
+    <p>Target endpoint: <code>{{ finding.endpoint.url if finding and finding.endpoint else 'N/A' }}</code></p>
 </div>
 
 {% if finding %}
-<div class="card detail-card">
-    <h2>Vulnerability Summary</h2>
-    <div class="detail-grid">
-        <div><strong>Attack Category:</strong> {{ finding.attack_type }}</div>
-        <div><strong>Severity:</strong> <span class="badge {{ finding.severity|lower }}">{{ finding.severity }}</span></div>
-        <div><strong>Risk Score:</strong> {{ finding.risk_score }} / 100</div>
-        <div><strong>Triggered Rule/Pattern:</strong> <code>{{ finding.signature_triggered or 'N/A' }}</code></div>
-    </div>
+<div class="card mb-2">
+    <h3>Vulnerability summary</h3>
+    <dl class="kv">
+        <dt>Attack category</dt><dd>{{ finding.attack_type }}</dd>
+        <dt>Severity</dt><dd><span class="badge {{ finding.severity|lower }}">{{ finding.severity }}</span></dd>
+        <dt>Confidence</dt><dd>{{ finding.finding_status }}</dd>
+        <dt>Risk score</dt><dd>{{ finding.risk_score }} / 100</dd>
+        <dt>Triggered rule</dt><dd><code>{{ finding.signature_triggered or 'N/A' }}</code></dd>
+    </dl>
+</div>
 
-    <h3>Detection Layer Point Contributions</h3>
-    <ul>
-        <li><strong>Layer 1 (Signature Rules):</strong> {{ finding.risk_score }} pts</li>
-        <li><strong>Layer 2 (ML Isolation Forest):</strong> {{ finding.ml_score }} pts</li>
-        <li><strong>Layer 3 (LSTM Sequence + Autoencoder):</strong> {{ finding.lstm_score + finding.autoencoder_score }} pts</li>
-    </ul>
+{% if proof_detail %}
+<div class="card mb-2">
+    <h3>Proof</h3>
+    <dl class="kv">
+        <dt>Baseline</dt><dd>{{ proof_detail.baseline or 'No baseline recorded' }}</dd>
+        <dt>Test</dt><dd><code>{{ proof_detail.test.method }} {{ proof_detail.test.endpoint }}</code>{% if proof_detail.test.payload %}<br><code>{{ proof_detail.test.payload }}</code>{% endif %}</dd>
+        <dt>Control</dt><dd>{% if proof_detail.control %}{{ proof_detail.control.type }}{% if proof_detail.control.repeat %} — {{ proof_detail.control.repeat }}{% endif %}{% if proof_detail.control.control %} — {{ proof_detail.control.control }}{% endif %}{% if proof_detail.control.reproduced_delay_s is defined %} — reproduced delay {{ proof_detail.control.reproduced_delay_s }}s{% endif %}{% else %}No separate control step for this category; proof is baseline-relative evidence.{% endif %}</dd>
+        <dt>Expected</dt><dd>{{ proof_detail.expected }}</dd>
+        <dt>Actual</dt><dd>{{ proof_detail.actual }}</dd>
+        <dt>Confidence</dt><dd>{{ proof_detail.confidence }}</dd>
+        <dt>Reason</dt><dd>{{ proof_detail.reason }}</dd>
+    </dl>
+</div>
+{% endif %}
 
-    <h3>Remediation Recommendation</h3>
-    <p class="recommendation-box">{{ finding.recommendation }}</p>
-
-    <h3>Request & Response Telemetry</h3>
-    <div class="code-block">
-        <p><strong>Response Status:</strong> {{ finding.response_status }}</p>
-        <p><strong>Response Size:</strong> {{ finding.response_size }} bytes</p>
-        <p><strong>Response Time:</strong> {{ finding.response_time }}s</p>
+<div class="card mb-2">
+    <h3>Detection layers</h3>
+    <p class="text-muted" style="font-size:0.82rem;">Real per-layer points recorded for this finding — never derived from the total score.</p>
+    {% set sig_pts = (finding.signature_score or 0.0) | round(2) %}
+    {% set ml_pts = (finding.ml_score or 0.0) | round(2) %}
+    {% set lstm_pts = (finding.lstm_score or 0.0) | round(2) %}
+    <div class="layer-rows">
+        <div class="layer-row">
+            <span class="layer-name">Layer 1 · Signature rules</span>
+            <span class="layer-bar"><span class="layer-fill layer-fill-sig" style="width: {{ [sig_pts / 40 * 100, 100] | min }}%"></span></span>
+            <span class="layer-pts">{{ sig_pts }} / 40 pts</span>
+        </div>
+        <div class="layer-row">
+            <span class="layer-name">Layer 2 · ML anomaly (Isolation Forest + ranker)</span>
+            <span class="layer-bar"><span class="layer-fill layer-fill-ml" style="width: {{ [ml_pts / 25 * 100, 100] | min }}%"></span></span>
+            <span class="layer-pts">{{ ml_pts }} / 25 pts</span>
+        </div>
+        <div class="layer-row">
+            <span class="layer-name">Layer 3 · Deep learning (response LSTM)</span>
+            <span class="layer-bar"><span class="layer-fill layer-fill-dl" style="width: {{ [lstm_pts / 15 * 100, 100] | min }}%"></span></span>
+            <span class="layer-pts">{{ lstm_pts }} / 15 pts</span>
+        </div>
     </div>
 </div>
+
+<div class="card mb-2">
+    <h3>How to fix it</h3>
+    <p style="font-size:0.92rem; color:var(--text-2);">{{ finding.recommendation }}</p>
+    <a class="btn btn-outline btn-sm mt-1" href="{{ url_for('dashboard.ai_assistant', q='Explain ' + finding.attack_type + ' and how to fix it') }}">Ask AI about this</a>
+</div>
+
+<div class="card">
+    <h3>Request &amp; response</h3>
+    <dl class="kv mb-1">
+        <dt>Response status</dt><dd>{{ finding.response_status }}</dd>
+        <dt>Response size</dt><dd>{{ finding.response_size }} bytes</dd>
+        <dt>Response time</dt><dd>{{ finding.response_time }}s</dd>
+    </dl>
+</div>
 {% else %}
-<p>Finding detail record not found.</p>
+<div class="card"><p>Finding detail record not found.</p></div>
 {% endif %}
 {% endblock %}

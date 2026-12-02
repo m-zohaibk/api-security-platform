@@ -96,6 +96,11 @@ def build_sarif_document(
                 "finding_status": status,
                 "confirmed": status.lower() == "confirmed",
                 "severity": severity,
+                # Scoring audit (2026-11-29): finding_status IS the
+                # confidence field; proof_detail is the structured proof
+                # record (None for Suspected / Informational findings).
+                "confidence": status,
+                "proof_detail": finding.get("proof_detail"),
                 "risk_score": finding.get("risk_score", 0.0),
                 "response_status": finding.get("response_status"),
                 "response_size": finding.get("response_size"),
@@ -111,7 +116,7 @@ def build_sarif_document(
             "driver": {
                 "name": "API Security & Anomaly Platform",
                 "version": tool_version,
-                "informationUri": "https://github.com/m-zohaibk/api-security-platform",
+                "informationUri": "https://github.com/rahimahkhan/api-security-scanner",
                 "rules": list(rules.values()),
             }
         },
@@ -125,6 +130,7 @@ def build_sarif_document(
                     "overall_severity": session_data.get("overall_severity", "Low"),
                     "total_endpoints_found": session_data.get("total_endpoints_found", 0),
                     "total_vulnerabilities_found": session_data.get("total_vulnerabilities_found", 0),
+                    "skipped_endpoints": session_data.get("skipped_endpoints", []),
                 },
             }
         ],

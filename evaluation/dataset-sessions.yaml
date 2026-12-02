@@ -1,0 +1,220 @@
+# Dataset sessions — the human-maintained record for dataset_card.py.
+# One entry per scan session. A session marked `excluded` or `superseded`
+# is listed with its reason and left out of the card's counts; its records
+# must be REMOVED from the dataset directory, not just ignored (the same
+# endpoint must not appear twice with different timing — that leaks
+# between folds). File paths are codespace paths: the card is generated
+# in the codespace, where the logs live.
+#
+# scanner_commit: the scanner code the scan ran on. `unknown` means it was
+# not recorded at scan time — verify from the codespace git reflog against
+# the file mtime before the card is used in the report. Sessions 3/4/5
+# were resolved that way 2026-11-28: the codespace reflog shows the clone
+# at 707e164 with no pull before the scans, and the log mtimes
+# (2026-11-27 19:55/21:24/21:37 PKT) fall between the clone and the next
+# pull — so all three ran on remote 707e164f.
+# harness_commit: the evaluation code the LABELING ran on (label_dataset.py
+# + ground-truth files at that commit). Sessions 6/7 were labeled on the
+# pulled 8157cae harness (2026-11-28); sessions 3/4 were first labeled on
+# 8157cae, then re-labeled 2026-11-28 23:22 PKT on the 6c2d6e5e harness
+# (the FA-02 ground-truth restriction) — the current files are from the
+# second re-label. Sessions 9/10 were labeled on 6c2d6e5e. Sessions 11-16
+# were labeled on the same tip as their scanner code (7280ad22 / 15daf751 /
+# 0597b78c). Sessions 17/18 ran on 9217b3b; session 18 was labeled on the
+# same tip.
+
+version: v4
+sessions:
+  - id: 3
+    app: fastapi
+    tier: development
+    mode: vulnerable
+    scanner_commit: 707e164f
+    harness_commit: 6c2d6e5e
+    run_date: "2026-11-27"
+    labeled_date: "2026-11-28"
+    file: /home/codespace/dynast-dataset-logs/dataset-session-3-labeled.jsonl
+    status: superseded
+    superseded_by: 18
+    reason: "Same fastapi vulnerable run as session 18, scanned on pre-fix code (707e164f, before the CMDi dispatch fix 7280ad22): FA-02 missed — the CMDi probe went out as GET and 405'd. Session 18 is the same run on fixed code; FA-02 is now a Suspected TP, still not Confirmed (see METHODOLOGY.md §12.1). 443 pairs vs session 18's 427."
+  - id: 4
+    app: fastapi
+    tier: development
+    mode: safe
+    scanner_commit: 707e164f
+    harness_commit: 6c2d6e5e
+    run_date: "2026-11-27"
+    labeled_date: "2026-11-28"
+    file: /home/codespace/dynast-dataset-logs/dataset-session-4-labeled.jsonl
+  - id: 6
+    app: php
+    tier: validation
+    mode: vulnerable
+    scanner_commit: 8c2e96b4
+    harness_commit: 8157cae
+    run_date: "2026-11-27"
+    labeled_date: "2026-11-28"
+    file: /home/codespace/dynast-dataset-logs/dataset-session-6-labeled.jsonl
+  - id: 7
+    app: php
+    tier: validation
+    mode: safe
+    scanner_commit: 8c2e96b4
+    harness_commit: 8157cae
+    run_date: "2026-11-27"
+    labeled_date: "2026-11-28"
+    file: /home/codespace/dynast-dataset-logs/dataset-session-7-labeled.jsonl
+  - id: 9
+    app: nestjs
+    tier: development
+    mode: vulnerable
+    scanner_commit: 6c2d6e5e
+    harness_commit: 6c2d6e5e
+    run_date: "2026-11-28"
+    labeled_date: "2026-11-29"
+    file: /home/codespace/dynast-dataset-logs/dataset-session-9-labeled.jsonl
+  - id: 10
+    app: nestjs
+    tier: development
+    mode: safe
+    scanner_commit: 6c2d6e5e
+    harness_commit: 6c2d6e5e
+    run_date: "2026-11-29"
+    labeled_date: "2026-11-29"
+    file: /home/codespace/dynast-dataset-logs/dataset-session-10-labeled.jsonl
+  - id: 15
+    app: laravel
+    tier: development
+    mode: vulnerable
+    scanner_commit: 0597b78c
+    harness_commit: 0597b78c
+    run_date: "2026-11-29"
+    labeled_date: "2026-11-29"
+    file: /home/codespace/dynast-dataset-logs/dataset-session-15-labeled.jsonl
+  - id: 16
+    app: laravel
+    tier: development
+    mode: safe
+    scanner_commit: 0597b78c
+    harness_commit: 0597b78c
+    run_date: "2026-11-29"
+    labeled_date: "2026-11-29"
+    file: /home/codespace/dynast-dataset-logs/dataset-session-16-labeled.jsonl
+  - id: 18
+    app: fastapi
+    tier: development
+    mode: vulnerable
+    scanner_commit: 9217b3b
+    harness_commit: 9217b3b
+    run_date: "2026-11-29"
+    labeled_date: "2026-11-29"
+    file: /home/codespace/dynast-dataset-logs/dataset-session-18-labeled.jsonl
+    note: "Re-scan of session 3 on the CMDi-dispatch-fixed code (7280ad22) + scoring audit (0cfc872). 427 pairs, 12 positive (11 effective, 1 not-effective). Score: Confirmed TP 4, FP 0, recall 44%, precision 100% (n=4); Confirmed+Suspected TP 7, FP 58, recall 78%, precision 11% (n=65); missed FA-09, FA-10. FA-02 is a Suspected TP (2x Suspected Command_Injection @10 on /api/reports/export) but did not Confirm: the probe goes out as POST now, but with parameter '' — the endpoint takes a raw Request, so the spec declares no requestBody and discovery records no json_fields; the payload goes out as a raw body and the shell never runs it. See METHODOLOGY.md §12.1. Supersedes session 3."
+  - id: 20
+    app: rails
+    tier: development
+    mode: vulnerable
+    scanner_commit: b773fb1f
+    harness_commit: b773fb1f
+    run_date: "2026-11-29"
+    labeled_date: "2026-11-29"
+    file: /home/codespace/dynast-dataset-logs/dataset-session-20-labeled.jsonl
+    note: "Rails vuln, 5th and last app (collection stops at 5 apps per METHODOLOGY.md §11 amendment). 24 pairs, 0 positive. Score: Confirmed TP 0, FP 0, recall 0%, precision 0% (n=0); Confirmed+Suspected TP 0, FP 1 (Mass_Assignment Suspected @10 on POST /api/signup/start — the GT item RA-08 is /api/signup/profile, so a genuine FP), recall 0%, precision 0% (n=1); missed all 9 (RA-01..RA-09). Cause: discovery found 4 endpoints vs 37 ops surface (no spec); none of the 9 GT routes was reachable except / and the signup flow."
+  - id: 21
+    app: rails
+    tier: development
+    mode: safe
+    scanner_commit: b773fb1f
+    harness_commit: b773fb1f
+    run_date: "2026-11-29"
+    labeled_date: "2026-11-29"
+    file: /home/codespace/dynast-dataset-logs/dataset-session-21-labeled.jsonl
+    note: "Rails safe twin. 24 pairs, 0 positive. Score: 0 Confirmed; Confirmed+Suspected FP 1 (same systematic Mass_Assignment Suspected on POST /api/signup/start as the vuln scan). All 5 safe twins: 0 Confirmed."
+  - id: 8
+    app: nestjs
+    tier: development
+    mode: vulnerable
+    scanner_commit: 8157cae
+    harness_commit: 8157cae
+    run_date: "2026-11-28"
+    labeled_date: "2026-11-28"
+    file: /home/codespace/dynast-dataset-logs/dataset-session-8-labeled.jsonl
+    status: excluded
+    reason: "Mislabeled: the XSS pair on /search logged parameter '' and failed to join NE-02 (parameter q). Fixed by dataset_bound_param (remote bf0af98c); the session is replaced by a re-scan, not repaired in place."
+  - id: 5
+    app: php
+    tier: validation
+    mode: vulnerable
+    scanner_commit: 707e164f
+    harness_commit: 8157cae
+    run_date: "2026-11-27"
+    labeled_date: "2026-11-28"
+    file: /home/codespace/dynast-dataset-logs/dataset-session-5-labeled.jsonl
+    status: superseded
+    superseded_by: 6
+    reason: "Same 44 pairs as session 6, scanned on pre-fix code (PH-06 missed by the XSS evidence-sweep bug). Session 6 is the same run on fixed code."
+  - id: 11
+    app: laravel
+    tier: development
+    mode: vulnerable
+    scanner_commit: 7280ad22
+    harness_commit: 7280ad22
+    run_date: "2026-11-29"
+    labeled_date: "2026-11-29"
+    file: /home/codespace/dynast-dataset-logs/dataset-session-11-labeled.jsonl
+    status: superseded
+    superseded_by: 15
+    reason: "Same 63 pairs as session 15, scanned on pre-fix code (7280ad22, before the quoteless XSS payload fix 0597b78c): LA-02 missed — the XSS probe's quotes broke the SQL and the sweep stole the finding to SQL_Injection. Session 15 is the same run on fixed code."
+  - id: 12
+    app: laravel
+    tier: development
+    mode: vulnerable
+    scanner_commit: 7280ad22
+    harness_commit: 7280ad22
+    run_date: "2026-11-29"
+    labeled_date: "2026-11-29"
+    file: /home/codespace/dynast-dataset-logs/dataset-session-12-labeled.jsonl
+    status: superseded
+    superseded_by: 15
+    reason: "Re-run of session 11 on the same pre-fix code (7280ad22); identical score and label. Superseded by session 15."
+  - id: 13
+    app: laravel
+    tier: development
+    mode: vulnerable
+    scanner_commit: 7280ad22
+    harness_commit: 7280ad22
+    run_date: "2026-11-29"
+    status: superseded
+    superseded_by: 15
+    reason: "Scored but never labeled (no labeled file exists); same pre-fix run as 11/12 on 7280ad22. Superseded by session 15."
+  - id: 14
+    app: laravel
+    tier: development
+    mode: vulnerable
+    scanner_commit: 15daf751
+    harness_commit: 15daf751
+    run_date: "2026-11-29"
+    labeled_date: "2026-11-29"
+    file: /home/codespace/dynast-dataset-logs/dataset-session-14-labeled.jsonl
+    status: superseded
+    superseded_by: 15
+    reason: "Same 63 pairs as session 15, scanned on XSS-sweep-fix-v1 code (15daf751): fix v1 did not change the live outcome — LA-02 still missed (the scanner got a JSON error response, not HTML reflection). Session 15 is the same run on the quoteless-payload code."
+  - id: 17
+    app: fastapi
+    tier: development
+    mode: vulnerable
+    scanner_commit: 9217b3b
+    harness_commit: 9217b3b
+    run_date: "2026-11-29"
+    status: superseded
+    superseded_by: 18
+    reason: "Duplicate run of the same fastapi re-scan on the same code (9217b3b), finished minutes before session 18; identical structure (427 pairs, 10 /export lines). Never scored or labeled. Superseded by session 18, the run whose log was pasted and verified."
+  - id: 19
+    app: rails
+    tier: development
+    mode: vulnerable
+    scanner_commit: b773fb1f
+    harness_commit: b773fb1f
+    run_date: "2026-11-29"
+    status: excluded
+    reason: "Dead-target scan: the manual container crashed at Puma boot (missing tmp/pids) before the scan, health check 000, 0 endpoints, 8x Network_Error. Log deleted (dataset-session-19.jsonl), never scored or labeled. The DB session id is consumed; the real rails scan is session 20."

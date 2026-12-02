@@ -1,3 +1,4 @@
+import difflib
 import os
 import re
 import sys
@@ -9,6 +10,44 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from config.logging_config import logger
 from config.settings import PAYLOADS_DIR
+
+# --- Time-based proof margin (tightened 2026-10-15) ---------------------------
+# A single slow response is not proof that a delay payload executed: target
+# slowness under scan load fabricated Confirmed findings live (CMDi @100 on
+# /about.php with only 3.64s against a SLEEP-style 5s payload; SQLi @100 on
+# /logout.php with a one-off 8.68s spike — neither page has a sink).
+# Confirming a time-based proof now requires BOTH:
+#   1. proportionality: the observed delay must reach the payload's own
+#      injected delay (minus tolerance), not merely clear a 3.0s floor;
+#   2. reproduction: an identical re-probe must show the delay again
+#      (telemetry key "time_proof_repro_delta", attached by the pipeline).
+# Direct analyze() callers without a re-probe keep the old single-measurement
+# contract (proportionality only); the live pipeline always re-probes.
+TIME_PROOF_FLOOR_SECONDS = 3.0
+TIME_PROOF_TOLERANCE_SECONDS = 1.0
+
+
+def extract_delay_seconds(payload: str) -> Optional[float]:
+    """Parse the explicit delay (seconds) a time-based payload asks for.
+
+    Handles SLEEP(n), pg_sleep(n), DBMS_LOCK.SLEEP(n), shell `sleep n`,
+    and WAITFOR DELAY 'h:m:s'. Returns None for delay syntax whose real
+    duration is unknowable up front (e.g. BENCHMARK iterations), which then
+    falls back to the plain 3.0s floor plus the reproduction requirement.
+    """
+    if not payload:
+        return None
+    m = re.search(r"(?i)\b(?:pg_sleep|dbms_lock\.sleep|sleep)\s*\(\s*(\d+(?:\.\d+)?)\s*\)", payload)
+    if m:
+        return float(m.group(1))
+    m = re.search(r"(?i)\bsleep(?!\s*\()\s+(\d+(?:\.\d+)?)s?\b", payload)
+    if m:
+        return float(m.group(1))
+    m = re.search(r"(?i)waitfor\s+delay\s+'(\d+):(\d+):(\d+(?:\.\d+)?)'", payload)
+    if m:
+        return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    return None
+
 
 class SignatureDetector:
     """
@@ -25,10 +64,7 @@ class SignatureDetector:
             r"(?i)(?:'|\")\s*(?:OR|AND)\s*(?:'|\")?\s*\d+\s*(?:'|\")?\s*=\s*(?:'|\")?\s*\d+",
             r"(?i)--\s*$",
             r"(?i)\bSLEEP\s*\(\s*\d+\s*\)",
-            r"(?i)\bBENCHMARK\s*\(",
-            # Bare quote probe used for error-based SQLi detection. Anchored so it
-            # only matches when the payload itself is a lone quote, never a URL.
-            r"^['\"]$"
+            r"(?i)\bBENCHMARK\s*\("
         ],
         "XSS": [
             r"(?i)<script[^>]*>.*?</script>",
@@ -67,26 +103,44 @@ class SignatureDetector:
             r"(?i)bearer\s+null",
             r"(?i)bearer\s+undefined",
             r"(?i)alg\s*:\s*\"?none\"?"
+        ],
+        "Mass_Assignment": [
+            r"(?i)\"admin\"\s*:\s*true"
         ]
     }
 
     SQL_ERROR_PATTERNS = [
         r"(?i)SQLAlchemyError",
         r"(?i)SyntaxError.*SQL",
-        r"(?i)you have an error in your sql syntax",
-        r"(?i)check the manual that corresponds to your (mariadb|mysql) server version",
-        # mysqli_ matches documentation text (e.g. mysql_native_password in
-        # setup guides/phpinfo), so only match it with error context.
-        r"(?i)mysqli?_sql_exception",
-        r"(?i)(warning|fatal error).{0,80}mysqli?_",
-        r"(?i)supplied argument is not a valid mysql",
-        r"(?i)mysql_fetch_array\(\)",
+        r"(?i)SQL syntax",
+        r"(?i)MySQL server version",
         r"(?i)SQLite3::SQLException",
         r"(?i)ORA-\d{5}",
         r"(?i)PostgreSQL.*ERROR",
         r"(?i)PG::SyntaxError",
         r"(?i)Microsoft OLE DB Provider for SQL Server",
-        r"(?i)unclosed quotation mark after the character string"
+        r"(?i)unclosed quotation mark after the character string",
+        # Generic driver-level error text, across ecosystems (Manus,
+        # 2026-11-27): the old list needed exact words like
+        # "SQLAlchemyError", but real Python tracebacks say
+        # "sqlalchemy.exc.OperationalError" and "sqlite3.OperationalError ...
+        # unrecognized token", which matched nothing — a real SQL error in
+        # the response was invisible to the detector. All of these are
+        # still baseline-gated (AUDIT-1): they only count when NEW in the
+        # probe response, so a page that always shows such text is not proof.
+        # Scoping note: the SQLAlchemy class is enumerated, NOT \w+ —
+        # IntegrityError (a constraint violation, e.g. a duplicate seed
+        # from the scan's own concurrent requests to a /createdb endpoint)
+        # is a state error, not injection evidence, and must not Confirm.
+        r"(?i)sqlalchemy\.exc\.(Operational|Programming|Data|Database|Interface)Error",
+        r"(?i)sqlite3\.(Operational|Programming)Error",
+        r"(?i)unrecognized token",
+        r"(?i)near \".*\": syntax error",
+        r"(?i)psycopg2\.\w*Error",
+        r"(?i)pymysql\.err\.\w+",
+        r"(?i)java\.sql\.SQLException",
+        r"(?i)SQLSTATE\[",
+        r"(?i)quoted string not properly terminated"
     ]
 
     CMD_OUTPUT_PATTERNS = [
@@ -95,6 +149,14 @@ class SignatureDetector:
         r"Windows\s+IP\s+Configuration"
     ]
 
+    # Parameter names that carry a file path. File-content evidence
+    # (e.g. /etc/passwd text) returned for a payload bound into one of
+    # these is file-read (LFI) evidence, not command execution.
+    FILE_PARAMETER_NAMES = frozenset({
+        "file", "filename", "filepath", "path", "page", "include",
+        "template", "doc", "document", "view", "dir", "folder",
+    })
+
     LFI_OUTPUT_PATTERNS = [
         r"root:x:0:0:",
         r"daemon:x:\d+:",
@@ -102,10 +164,11 @@ class SignatureDetector:
         r"\[boot loader\]"
     ]
 
-    XXE_OUTPUT_PATTERNS = LFI_OUTPUT_PATTERNS + [
-        r"(?i)localhost",
-        r"(?i)hostname"
-    ]
+    # AUDIT-4: the words 'localhost'/'hostname' are NOT file-content proof.
+    # They appear in ordinary XML (a <host> element, a config dump). XXE
+    # proof needs real file content (the LFI patterns above) or a unique
+    # canary value — anything weaker confirms XML that was never exploited.
+    XXE_OUTPUT_PATTERNS = LFI_OUTPUT_PATTERNS
 
     REQUIRED_SECURITY_HEADERS = [
         "Content-Security-Policy",
@@ -128,7 +191,14 @@ class SignatureDetector:
         r"(?i)[\"']?password[\"']?\s*[:=]\s*[\"'][^\"']+[\"']",
         r"(?i)[\"']?secret_key[\"']?\s*[:=]\s*[\"'][^\"']+[\"']",
         r"(?i)[\"']?access_token[\"']?\s*[:=]\s*[\"'][^\"']+[\"']",
-        r"(?i)[\"']?api_key[\"']?\s*[:=]\s*[\"'][^\"']+[\"']"
+        r"(?i)[\"']?api_key[\"']?\s*[:=]\s*[\"'][^\"']+[\"']",
+        # PII (merge-pass audit): the credential-only list missed personal
+        # data entirely — an unauthenticated profile response carrying a
+        # government ID matched nothing and produced no finding at all
+        # (lab target LAB-03). Patterns stay high-precision: an SSN-shaped
+        # value, or an ssn field with a value.
+        r"(?i)[\"']?ssn[\"']?\s*[:=]\s*[\"'][^\"']+[\"']",
+        r"\b\d{3}-\d{2}-\d{4}\b"
     ]
 
     def __init__(self, payloads_dir: Optional[str] = None):
@@ -153,6 +223,19 @@ class SignatureDetector:
         return patterns
 
     @staticmethod
+    def _evidence_is_new(pattern: str, response_body: str, baseline_body: str) -> bool:
+        """True when `pattern` matches the probe response but NOT the baseline.
+
+        AUDIT-1: a signature already present in the baseline (a docs page
+        showing an SQL error example, a page that always prints /etc/passwd
+        content) is not evidence the probe caused it. With no baseline any
+        match counts, so direct analyze() callers keep the old behaviour.
+        """
+        if not re.search(pattern, response_body or ""):
+            return False
+        return not re.search(pattern, baseline_body or "")
+
+    @staticmethod
     def _body_difference_ratio(baseline_body: str, response_body: str) -> float:
         baseline = (baseline_body or "").strip()
         current = (response_body or "").strip()
@@ -160,14 +243,67 @@ class SignatureDetector:
             return 0.0
         if not baseline or not current:
             return 1.0
-        common = 0
-        for left, right in zip(baseline, current):
-            if left != right:
-                break
-            common += 1
-        prefix_ratio = common / max(len(baseline), len(current))
-        length_ratio = abs(len(baseline) - len(current)) / max(len(baseline), len(current))
-        return round(min(1.0, max(1.0 - prefix_ratio, length_ratio)), 4)
+
+        # Mask dynamic runtime noise (timestamps, UUIDs) to prevent false differential drift
+        time_uuid_pattern = r'\b(?:\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\b'
+        norm_baseline = re.sub(time_uuid_pattern, "NORM_VAR", baseline)
+        norm_current = re.sub(time_uuid_pattern, "NORM_VAR", current)
+
+        # Use accurate ratio() on contiguous character sequences rather than quick_ratio() approximation
+        similarity = difflib.SequenceMatcher(None, norm_baseline, norm_current).ratio()
+        difference_ratio = round(1.0 - similarity, 4)
+        return float(difference_ratio)
+
+    def _time_proof_gate(self, category: str, time_delta: float, payload: str,
+                         repro_delta: Optional[float], repro_failed: bool) -> Dict[str, Any]:
+        """Tightened time-based proof gate (2026-10-15).
+
+        Returns one of:
+          {"verdict": "confirmed", "proof": <poc text>}
+          {"verdict": "rejected",  "reason": <why the delay is not proof>}
+          {"verdict": "absent"}   -- no delay syntax / too fast to even attempt
+
+        "confirmed" requires the delay syntax for the category, the observed
+        delay to reach the payload's own injected delay (minus tolerance,
+        never below the 3.0s floor), and — when the pipeline supplies one —
+        the same delay on the reproduction re-probe. A re-probe that failed
+        or timed out is never proof, so it downgrades outright.
+        """
+        delay_syntax = (
+            r"(?i)\b(?:sleep|benchmark|pg_sleep|waitfor\s+delay)\s*\("
+            if category == "SQL_Injection" else r"(?i)\bsleep\b"
+        )
+        if not (time_delta > TIME_PROOF_FLOOR_SECONDS
+                and re.search(delay_syntax, payload or "")):
+            return {"verdict": "absent"}
+        injected = extract_delay_seconds(payload or "")
+        required = max(TIME_PROOF_FLOOR_SECONDS,
+                       (injected - TIME_PROOF_TOLERANCE_SECONDS)
+                       if injected is not None else TIME_PROOF_FLOOR_SECONDS)
+        if time_delta < required:
+            if injected is not None:
+                reason = (f"observed delay {time_delta:.2f}s below the required "
+                          f"{required:.2f}s for the injected {injected:g}s delay — "
+                          f"the sleep did not execute; likely target slowness")
+            else:
+                reason = (f"observed delay {time_delta:.2f}s below the required "
+                          f"{required:.2f}s")
+            return {"verdict": "rejected", "reason": reason}
+        if repro_failed:
+            return {"verdict": "rejected",
+                    "reason": "delay did not reproduce: the verification re-probe "
+                              "failed or timed out, so no proof exists"}
+        if repro_delta is not None and repro_delta < required:
+            return {"verdict": "rejected",
+                    "reason": (f"delay did not reproduce on re-probe "
+                               f"({repro_delta:.2f}s < required {required:.2f}s) — "
+                               f"likely one-off target slowness under load")}
+        attack_label = category.replace("_", " ")
+        proof = (f"Time-based {attack_label}: explicit delay payload reproduced — "
+                 f"delay {time_delta:.2f}s"
+                 + (f", re-probe {repro_delta:.2f}s" if repro_delta is not None else "")
+                 + f" >= required {required:.2f}s")
+        return {"verdict": "confirmed", "proof": proof}
 
     def analyze(self, telemetry_data: Dict[str, Any], baseline_telemetry: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """
@@ -188,23 +324,31 @@ class SignatureDetector:
         target_string = f"{url} {payload}"
         content_type = str(resp_headers.get("content-type", "") or resp_headers.get("Content-Type", "")).lower()
 
-        # Hard Response Gate 1: Network / Unreachable / Status 0 or None.
-        # If the baseline was healthy and only the active probe disconnected,
+        # Hard Response Gate 1: Network / Unreachable / Timeout.
+        # Status 0/None means the connection dropped; our synthetic 408 means the
+        # probe timed out with no usable response. Either way there is no response
+        # to analyze, so payload-syntax matching below must not fire.
+        # If the baseline was healthy and only the active probe failed,
         # preserve that differential as a suspected request-impact signal.
-        if resp_status in [0, None]:
+        if resp_status in [0, None, 408]:
             baseline_status = (baseline_telemetry or {}).get("status_code")
-            baseline_reachable = baseline_status is not None and 200 <= int(baseline_status) < 500 and baseline_status != 404
+            # A timed-out baseline (408) is not a usable reference: no response
+            # was ever received, so no differential can be claimed from it.
+            baseline_reachable = (baseline_status is not None
+                                  and 200 <= int(baseline_status) < 500
+                                  and baseline_status not in (404, 408))
+            timed_out = (resp_status == 408)
             if baseline_reachable and payload:
                 return {
                     "matched": True,
                     "has_proof": False,
                     "is_vulnerable": False,
-                    "attack_type": "Application_Connection_Reset",
-                    "pattern_matched": "Active payload caused target connection reset",
+                    "attack_type": "Application_Request_Timeout" if timed_out else "Application_Connection_Reset",
+                    "pattern_matched": "Active payload caused request timeout" if timed_out else "Active payload caused target connection reset",
                     "finding_status": "Suspected",
                     "confidence": "Low",
                     "points": 10,
-                    "proof_of_concept": "Target disconnected during an active probe after a healthy baseline; exploit proof not established",
+                    "proof_of_concept": "Target timed out during an active probe after a healthy baseline; exploit proof not established" if timed_out else "Target disconnected during an active probe after a healthy baseline; exploit proof not established",
                     "missing_headers": []
                 }
             return {
@@ -212,11 +356,11 @@ class SignatureDetector:
                 "has_proof": False,
                 "is_vulnerable": False,
                 "attack_type": "Network_Error",
-                "pattern_matched": "HTTP Status 0 / Network Dropped",
+                "pattern_matched": "HTTP 408 / Probe request timed out" if timed_out else "HTTP Status 0 / Network Dropped",
                 "finding_status": "UNREACHABLE / NETWORK_DROPPED",
                 "confidence": "None",
                 "points": 0,
-                "proof_of_concept": "HTTP request failed or network connection dropped (Status 0/None)",
+                "proof_of_concept": "Probe request timed out with no usable response (HTTP 408); target unreachable or network stalled" if timed_out else "HTTP request failed or network connection dropped (Status 0/None)",
                 "missing_headers": []
             }
 
@@ -251,7 +395,9 @@ class SignatureDetector:
             }
 
         # Hard Response Gate 2: WAF Block / Edge Block / 404 Not Found
-        if resp_status in [403, 404, 405, 429, 502, 503, 504] or (resp_status == 202 and resp_size == 0):
+        # (A 202 Accepted with an empty body is a legitimate async response,
+        # not a block — it flows through normal analysis.)
+        if resp_status in [403, 404, 405, 429, 502, 503, 504]:
             status_desc = "Resource Not Found" if resp_status == 404 else "WAF / Edge Block"
             return {
                 "matched": False,
@@ -273,20 +419,33 @@ class SignatureDetector:
         combined_probe_text = f"{target_string} {auth_header_val}"
 
         expected_category = telemetry_data.get("attack_category")
-        if expected_category == "SQL_Injection_Credential":
-            expected_category = "SQL_Injection"
-        categories = [expected_category] if expected_category in self.REGEX_RULES else []
-        categories += [category for category in ["SQL_Injection", "XSS", "Command_Injection", "Local_File_Inclusion", "XXE", "GraphQL_Introspection", "Open_Redirect", "Auth_Weakness", "BOLA_IDOR"] if category != expected_category]
-        for category in categories:
-            rules = self.REGEX_RULES.get(category, [])
-            for rule in rules:
-                probe_match = re.search(rule, payload) if category == "Open_Redirect" else (re.search(rule, payload) or re.search(rule, combined_probe_text))
-                if probe_match:
-                    candidate_category = category
-                    candidate_rule = rule
+        if telemetry_data.get("cross_identity_probe"):
+            candidate_category = "BOLA_IDOR"
+            candidate_rule = "marker-backed probe"
+        elif telemetry_data.get("mass_assignment_probe"):
+            candidate_category = "Mass_Assignment"
+            candidate_rule = "marker-backed probe"
+        else:
+            credential_probe = expected_category == "SQL_Injection_Credential"
+            if credential_probe:
+                expected_category = "SQL_Injection"
+            categories = [expected_category] if expected_category in self.REGEX_RULES else []
+            # BOLA_IDOR is intentionally excluded from keyword auto-categorization:
+            # merely scanning a URL like /users/123 must not label the probe as a
+            # BOLA test. BOLA is only categorized via the cross_identity_probe
+            # marker (set by the dedicated proof probe), or via the response-based
+            # fallback check below (sensitive data returned without auth).
+            categories += [category for category in ["SQL_Injection", "XSS", "Command_Injection", "Local_File_Inclusion", "XXE", "GraphQL_Introspection", "Open_Redirect", "Auth_Weakness"] if category != expected_category]
+            for category in categories:
+                rules = self.REGEX_RULES.get(category, [])
+                for rule in rules:
+                    probe_match = re.search(rule, payload) if category == "Open_Redirect" else (re.search(rule, payload) or re.search(rule, combined_probe_text))
+                    if probe_match:
+                        candidate_category = category
+                        candidate_rule = rule
+                        break
+                if candidate_category:
                     break
-            if candidate_category:
-                break
 
         has_proof = False
         proof_of_concept = ""
@@ -304,9 +463,79 @@ class SignatureDetector:
 
         time_delta = max(0.0, resp_time - baseline_time)
         size_delta = resp_size - baseline_size
+        # Time-based proof verification (pipeline): the delay must reproduce on
+        # an identical re-probe before it counts as proof. Attached by main.py
+        # after re-sending the probe; None means no re-probe was performed
+        # (direct analyze() callers keep the single-measurement contract).
+        repro_delta = telemetry_data.get("time_proof_repro_delta")
+        repro_failed = bool(telemetry_data.get("time_proof_repro_failed"))
         body_difference_ratio = self._body_difference_ratio(baseline_body, resp_body)
         status_changed = resp_status != baseline_status
         differential_signal = bool(baseline_telemetry) and (status_changed or abs(size_delta) >= 64 or body_difference_ratio >= 0.25)
+
+        # Cross-category response-evidence sweep (M2 fix): the server's response
+        # is stronger evidence than the payload's syntax guess. If the body
+        # proves a DIFFERENT vulnerability class than the payload category
+        # suggests (e.g. an XSS payload triggered a SQL error), the response
+        # evidence wins and the finding is attributed correctly.
+        response_evidence_category = None
+        response_evidence_detail = ""
+        if payload:
+            _sql_err = next((err for err in self.SQL_ERROR_PATTERNS if self._evidence_is_new(err, resp_body, baseline_body)), None)
+            _cmd_out = next((pat for pat in self.CMD_OUTPUT_PATTERNS if self._evidence_is_new(pat, resp_body, baseline_body)), None)
+            _lfi_sig = next((sig for sig in self.LFI_OUTPUT_PATTERNS if self._evidence_is_new(sig, resp_body, baseline_body)), None)
+            if _sql_err:
+                response_evidence_category, response_evidence_detail = "SQL_Injection", f"SQL Error signature matched: {_sql_err}"
+            elif _cmd_out:
+                response_evidence_category, response_evidence_detail = "Command_Injection", f"Command execution signature matched: {_cmd_out}"
+            elif _lfi_sig and resp_size > 0:
+                response_evidence_category, response_evidence_detail = "Local_File_Inclusion", f"Local file content signature matched: {_lfi_sig}"
+            if response_evidence_category and response_evidence_category != candidate_category:
+                # Don't steal the finding when the payload's own category also
+                # has response evidence (e.g. /etc/passwd content matches both
+                # the LFI and command-output pattern lists) — the payload
+                # context disambiguates. Only re-attribute when the payload's
+                # category has no response evidence of its own.
+                _candidate_has_evidence = (
+                    (candidate_category == "SQL_Injection" and _sql_err is not None)
+                    or (candidate_category == "Command_Injection" and _cmd_out is not None)
+                    or (candidate_category == "Local_File_Inclusion" and _lfi_sig is not None)
+                    or (candidate_category == "XXE" and _lfi_sig is not None)
+                    # XSS was missing from this guard (2026-11-27): an XSS
+                    # payload whose quote also breaks the query returns BOTH
+                    # reflection and a SQL error, and the sweep stole the
+                    # finding to SQL_Injection even though the XSS proof
+                    # held (php DynaST PH-06). The check mirrors the XSS
+                    # branch's own proof condition.
+                    # 2026-11-29 (laravel DynaST LA-02): the 2xx gate is
+                    # gone — the 500 error page reflected the payload
+                    # verbatim inside the echoed SQL query, so the guard
+                    # failed on the only condition that did not hold.
+                    # Reflection is the evidence whatever the status.
+                    or (candidate_category == "XSS" and payload and payload in resp_body
+                        and payload not in baseline_body
+                        and any(ct in content_type for ct in ("text/html", "application/xml"))
+                        and resp_size > 0)
+                )
+                if not _candidate_has_evidence:
+                    candidate_category = response_evidence_category
+                    candidate_rule = response_evidence_detail
+                    attack_type = candidate_category
+
+        # AUDIT-6: error-differential SQLi. A quote-bearing SQLi probe that
+        # errors with a generic 5xx while the baseline is healthy is a
+        # differential signal even with no database-error text (real VAmPI
+        # behaviour: generic 500, no SQL error). Route it into the
+        # SQL_Injection branch so its differential logic can grade it
+        # Suspected. Requires a real differential (probe-only 5xx), so a
+        # clean 200 response still yields no SQLi finding.
+        if (not candidate_category and expected_category == "SQL_Injection"
+                and payload and ("'" in payload or '"' in payload)
+                and baseline_telemetry
+                and int(resp_status or 0) >= 500
+                and int((baseline_telemetry or {}).get("status_code") or 0) < 500):
+            candidate_category = "SQL_Injection"
+            candidate_rule = "error-differential (probe-only 5xx vs healthy baseline)"
 
         # Strict Proof Verifiers Criteria (Section 3)
         if candidate_category:
@@ -314,9 +543,15 @@ class SignatureDetector:
             pattern_matched = candidate_rule
 
             if candidate_category == "XSS":
-                # Verbatim unescaped Reflection check in text/html or application/xml
+                # Verbatim unescaped Reflection check in text/html or application/xml.
+                # AUDIT-1: the payload must not already be in the baseline — a
+                # page that always prints the literal string is not reflection.
+                # 2026-11-29 (laravel LA-02): no status gate — a verbatim
+                # unescaped reflection in HTML is proof whatever the status;
+                # error pages that echo the request unescaped are a real
+                # reflected-XSS vector.
                 is_html_xml = any(ct in content_type for ct in ["text/html", "application/xml"])
-                if payload and payload in resp_body and is_html_xml and resp_size > 0 and resp_status == 200:
+                if payload and payload in resp_body and payload not in baseline_body and is_html_xml and resp_size > 0:
                     matched = True
                     has_proof = True
                     finding_status = "Confirmed"
@@ -332,8 +567,12 @@ class SignatureDetector:
                     proof_of_concept = "Payload syntax matched but missing verbatim HTML/XML unescaped reflection"
 
             elif candidate_category == "SQL_Injection":
-                # Error-based SQL trace verification OR Time-based SQLi (time_delta > 3.0s)
-                matched_sql_err = next((err for err in self.SQL_ERROR_PATTERNS if re.search(err, resp_body)), None)
+                # Error-based SQL trace verification OR Time-based SQLi
+                # (tightened gate: delay must be proportional to the injected
+                # sleep AND reproduce on a re-probe). AUDIT-1: the error
+                # text must be new in the probe response, not already in
+                # the baseline.
+                matched_sql_err = next((err for err in self.SQL_ERROR_PATTERNS if self._evidence_is_new(err, resp_body, baseline_body)), None)
                 if matched_sql_err:
                     matched = True
                     has_proof = True
@@ -341,27 +580,53 @@ class SignatureDetector:
                     confidence = "High"
                     points = 40
                     proof_of_concept = f"SQL Error signature matched: {matched_sql_err}"
-                elif time_delta > 3.0 and re.search(r"(?i)\b(?:sleep|benchmark|pg_sleep|waitfor\s+delay)\s*\(", payload):
+                elif (resp_status in [200, 201]
+                        and baseline_status in [401, 403]
+                        and re.search(r'(?i)"(access_token|refresh_token|token|session_id|jwt)"\s*:', resp_body)
+                        and not re.search(r'(?i)"(access_token|refresh_token|token|session_id|jwt)"\s*:', baseline_body)):
+                    # Auth-bypass proof (merge-pass audit, lab target LAB-01):
+                    # the invalid-credential baseline was REJECTED (401/403,
+                    # no session artifact), while the SQLi probe response was
+                    # issued a session token. The payload alone flipped
+                    # rejection into authenticated success — that is proof of
+                    # injection-driven authentication bypass, not a mere
+                    # differential. Applies to any SQLi probe category: the
+                    # generic GET probe proved the bypass in the audit while
+                    # the JSON-shaped credential probe could not reach the
+                    # form login's sink, so scoping proof to one probe type
+                    # graded identical evidence inconsistently.
                     matched = True
                     has_proof = True
                     finding_status = "Confirmed"
                     confidence = "High"
                     points = 40
-                    proof_of_concept = f"Time-based SQLi response delay detected for an explicit delay payload: {time_delta:.2f}s > 3.00s"
+                    proof_of_concept = "Credential SQLi tautology bypassed authentication: invalid-credential baseline was rejected, probe response issued a session token"
                 else:
-                    matched = True
-                    has_proof = False
-                    finding_status = "Suspected"
-                    confidence = "Medium" if differential_signal else "Low"
-                    points = 15 if differential_signal else 10
-                    if differential_signal:
-                        proof_of_concept = (
-                            "SQL parameter payload caused a differential response without database-error or timing proof: "
-                            f"status_changed={status_changed}, size_delta={size_delta}, "
-                            f"body_difference_ratio={body_difference_ratio:.4f}"
-                        )
+                    time_gate = self._time_proof_gate("SQL_Injection", time_delta,
+                                                      payload, repro_delta, repro_failed)
+                    if time_gate["verdict"] == "confirmed":
+                        matched = True
+                        has_proof = True
+                        finding_status = "Confirmed"
+                        confidence = "High"
+                        points = 40
+                        proof_of_concept = time_gate["proof"]
                     else:
-                        proof_of_concept = "SQL parameter payload syntax matched without database error, differential response, or execution time delay"
+                        matched = True
+                        has_proof = False
+                        finding_status = "Suspected"
+                        confidence = "Medium" if differential_signal else "Low"
+                        points = 15 if differential_signal else 10
+                        if differential_signal:
+                            proof_of_concept = (
+                                "SQL parameter payload caused a differential response without database-error or timing proof: "
+                                f"status_changed={status_changed}, size_delta={size_delta}, "
+                                f"body_difference_ratio={body_difference_ratio:.4f}"
+                            )
+                        else:
+                            proof_of_concept = "SQL parameter payload syntax matched without database error, differential response, or execution time delay"
+                        if time_gate["verdict"] == "rejected":
+                            proof_of_concept += f"; time-based proof rejected: {time_gate['reason']}"
 
             elif candidate_category == "GraphQL_Introspection":
                 matched_graphql = bool(re.search(r'(?i)"__schema"|"queryType"|"__typename"', resp_body))
@@ -390,7 +655,16 @@ class SignatureDetector:
                 resolved_hostname = (resolved_location.hostname or "").lower() if resolved_location else ""
                 base_hostname = (base_location.hostname or "").lower()
                 is_external = bool(resolved_hostname and resolved_hostname != base_hostname)
-                if 300 <= int(resp_status or 0) < 400 and is_external:
+                # AUDIT-2: the redirect must go to the host we injected, and
+                # the baseline must not already redirect there (e.g. a login
+                # page that always sends users to its SSO site). Any external
+                # redirect — even to an unrelated host — is not proof.
+                injected_hostname = (urlsplit(payload).hostname or "").lower() if payload else ""
+                baseline_location = next((str(value) for key, value in (baseline_telemetry or {}).get("response_headers", {}).items() if str(key).lower() == "location"), "")
+                baseline_hostname = (urlsplit(urljoin(url, baseline_location)).hostname or "").lower() if baseline_location else ""
+                goes_to_injected = bool(injected_hostname and resolved_hostname == injected_hostname)
+                already_in_baseline = bool(baseline_hostname and baseline_hostname == resolved_hostname)
+                if 300 <= int(resp_status or 0) < 400 and is_external and goes_to_injected and not already_in_baseline:
                     matched = True
                     has_proof = True
                     finding_status = "Confirmed"
@@ -406,9 +680,9 @@ class SignatureDetector:
                     proof_of_concept = "Redirect payload matched without an external 3xx Location response"
 
             elif candidate_category == "XXE":
-                matched_xxe_sig = next((pattern for pattern in self.XXE_OUTPUT_PATTERNS if re.search(pattern, resp_body)), None)
+                matched_xxe_sig = next((pattern for pattern in self.XXE_OUTPUT_PATTERNS if self._evidence_is_new(pattern, resp_body, baseline_body)), None)
                 is_xml_probe = bool(re.search(r"(?is)<!DOCTYPE[^>]+(?:<!ENTITY|SYSTEM)", payload)) and "xml" in content_type
-                if matched_xxe_sig and is_xml_probe and resp_status == 200 and resp_size > 0:
+                if matched_xxe_sig and is_xml_probe and 200 <= resp_status < 300 and resp_size > 0:
                     matched = True
                     has_proof = True
                     finding_status = "Confirmed"
@@ -424,8 +698,8 @@ class SignatureDetector:
                     proof_of_concept = "XXE entity syntax matched without XML content type and local canary proof"
 
             elif candidate_category == "Local_File_Inclusion":
-                matched_lfi_sig = next((pattern for pattern in self.LFI_OUTPUT_PATTERNS if re.search(pattern, resp_body)), None)
-                if matched_lfi_sig and resp_status == 200 and resp_size > 0:
+                matched_lfi_sig = next((pattern for pattern in self.LFI_OUTPUT_PATTERNS if self._evidence_is_new(pattern, resp_body, baseline_body)), None)
+                if matched_lfi_sig and 200 <= resp_status < 300 and resp_size > 0:
                     matched = True
                     has_proof = True
                     finding_status = "Confirmed"
@@ -441,35 +715,80 @@ class SignatureDetector:
                     proof_of_concept = "File traversal syntax matched without known local-file content"
 
             elif candidate_category == "Command_Injection":
-                # Shell output signature OR Time-based delay > 3.0s
-                matched_cmd_sig = next((cmd_pat for cmd_pat in self.CMD_OUTPUT_PATTERNS if re.search(cmd_pat, resp_body)), None)
-                if matched_cmd_sig:
+                # Shell output signature OR Time-based delay
+                # (tightened gate: delay must be proportional to the injected
+                # sleep AND reproduce on a re-probe).
+                matched_cmd_sig = next((cmd_pat for cmd_pat in self.CMD_OUTPUT_PATTERNS if self._evidence_is_new(cmd_pat, resp_body, baseline_body)), None)
+                # File-parameter attribution (merge-pass audit): the shared
+                # /etc/passwd pattern is file-content evidence. When the
+                # payload was bound into a file/path parameter, that content
+                # came from the file-read path, not from command execution —
+                # the LFI dispatch on the same endpoint claims it. Downgrade
+                # to Suspected instead of a false Confirmed CMDi (lab target
+                # /read?file= produced a Confirmed Command_Injection purely
+                # because the CMDi probe's payload, bound into ?file=,
+                # contained the word "passwd").
+                _bound_param = str(telemetry_data.get("bound_parameter") or "").lower()
+                if (matched_cmd_sig == r"root:x:0:0:"
+                        and _bound_param in self.FILE_PARAMETER_NAMES):
+                    matched_cmd_sig = None
+                    matched = True
+                    has_proof = False
+                    finding_status = "Suspected"
+                    confidence = "Low"
+                    points = 10
+                    proof_of_concept = ("File content signature matched via a file parameter "
+                                        "— classified as Local_File_Inclusion evidence, "
+                                        "not command execution")
+                elif matched_cmd_sig:
                     matched = True
                     has_proof = True
                     finding_status = "Confirmed"
                     confidence = "High"
                     points = 40
                     proof_of_concept = f"Command execution signature matched: {matched_cmd_sig}"
-                elif time_delta > 3.0:
-                    matched = True
-                    has_proof = True
-                    finding_status = "Confirmed"
-                    confidence = "High"
-                    points = 40
-                    proof_of_concept = f"Time-based Command Injection delay detected: {time_delta:.2f}s > 3.00s"
                 else:
-                    matched = True
-                    has_proof = False
-                    finding_status = "Suspected"
-                    confidence = "Low"
-                    points = 10
-                    proof_of_concept = "Command payload syntax matched without shell output or execution delay"
+                    time_gate = self._time_proof_gate("Command_Injection", time_delta,
+                                                      payload, repro_delta, repro_failed)
+                    if time_gate["verdict"] == "confirmed":
+                        matched = True
+                        has_proof = True
+                        finding_status = "Confirmed"
+                        confidence = "High"
+                        points = 40
+                        proof_of_concept = time_gate["proof"]
+                    elif time_delta > 3.0:
+                        # Slowness alone is not proof: the shipped payloads contain
+                        # no delay function, or the delay did not prove execution,
+                        # so a slow response is only a lead.
+                        matched = True
+                        has_proof = False
+                        finding_status = "Suspected"
+                        confidence = "Low"
+                        points = 10
+                        if time_gate["verdict"] == "rejected":
+                            proof_of_concept = (f"Time-based proof rejected: {time_gate['reason']}; "
+                                                f"slow response ({time_delta:.2f}s > 3.00s) is only a lead")
+                        else:
+                            proof_of_concept = f"Response was slow ({time_delta:.2f}s > 3.00s) but the payload contains no delay function; execution not proven"
+                    else:
+                        matched = True
+                        has_proof = False
+                        finding_status = "Suspected"
+                        confidence = "Low"
+                        points = 10
+                        proof_of_concept = "Command payload syntax matched without shell output or execution delay"
 
             elif candidate_category == "Auth_Weakness":
                 auth_hdr = telemetry_data.get("request_headers", {}).get("Authorization", "")
                 is_jwt_alg_none = bool(re.search(r"(?i)alg\s*:\s*\"?none\"?", target_string))
                 has_sensitive_data = any(re.search(pat, resp_body, re.I) for pat in [r"\"email\":", r"\"password\":", r"\"admin\":", r"\"token\":"])
-                if (resp_status in [200, 201] and (has_sensitive_data or not auth_hdr or is_jwt_alg_none)):
+                # AUDIT-3: a public endpoint returning 200 with no auth header
+                # is not proof of an auth weakness — the probe must differ
+                # from the baseline (e.g. baseline 401 vs probe 200 with
+                # data). Without a differential the endpoint is public by
+                # default, not vulnerable.
+                if (resp_status in [200, 201] and differential_signal and (has_sensitive_data or not auth_hdr or is_jwt_alg_none)):
                     matched = True
                     has_proof = True
                     finding_status = "Confirmed"
@@ -485,22 +804,70 @@ class SignatureDetector:
                     proof_of_concept = "Unverified auth parameter payload"
 
             elif candidate_category == "BOLA_IDOR":
-                auth_header = telemetry_data.get("request_headers", {}).get("Authorization", "")
-                has_sensitive_data = any(re.search(pat, resp_body, re.I) for pat in [r"\"email\":", r"\"ssn\":", r"\"password\":", r"\"role\":", r"\"token\":", r"\"username\":"])
-                if resp_status in [200, 201] and has_sensitive_data and not auth_header:
-                    matched = True
-                    has_proof = True
-                    finding_status = "Confirmed"
-                    confidence = "High"
-                    points = 40
-                    proof_of_concept = "Unauthorized object access returned sensitive object properties in 200 OK body"
+                if telemetry_data.get("cross_identity_probe") and resp_status in [200, 204]:
+                    if telemetry_data.get("canary_verified"):
+                        matched = True
+                        has_proof = True
+                        finding_status = "Confirmed"
+                        confidence = "High"
+                        points = 45
+                        proof_of_concept = "Authenticated as one user, mutated a different user's object via path parameter, then verified the mutation by authenticating as the victim: object ownership was never checked"
+                    else:
+                        matched = True
+                        has_proof = False
+                        finding_status = "Suspected"
+                        confidence = "Low"
+                        points = 15
+                        proof_of_concept = "Cross-identity mutation returned 2xx but the mutation was not verified against the victim account; exploit proof not established"
+                else:
+                    auth_header = telemetry_data.get("request_headers", {}).get("Authorization", "")
+                    has_sensitive_data = any(re.search(pat, resp_body, re.I) for pat in [r"\"email\":", r"\"ssn\":", r"\"password\":", r"\"role\":", r"\"token\":", r"\"username\":"])
+                    if resp_status in [200, 201] and has_sensitive_data and not auth_header:
+                        # AUDIT-5: unauthenticated sensitive data is disclosure,
+                        # not proof of a cross-identity access failure — the
+                        # endpoint may be public. Confirmed requires the
+                        # canary-verified cross-identity proof above.
+                        matched = True
+                        has_proof = False
+                        finding_status = "Suspected"
+                        confidence = "Low"
+                        points = 15
+                        proof_of_concept = "Unauthenticated access returned sensitive object properties, but no cross-identity access failure was proven; the endpoint may be public — Confirmed requires a canary-verified cross-identity proof"
+                    else:
+                        matched = True
+                        has_proof = False
+                        finding_status = "Suspected"
+                        confidence = "Low"
+                        points = 10
+                        proof_of_concept = "Object ID path queried without confirmed sensitive object disclosure"
+
+            elif candidate_category == "Mass_Assignment":
+                if telemetry_data.get("mass_assignment_probe") and resp_status in [200, 204]:
+                    if telemetry_data.get("privilege_verified"):
+                        matched = True
+                        has_proof = True
+                        finding_status = "Confirmed"
+                        confidence = "High"
+                        points = 45
+                        proof_of_concept = (
+                            "Registered a new account with an unexpected 'admin' field in the request body; "
+                            "the server stored the elevated privilege (verified by reading the account back), "
+                            "proving unauthorized privilege escalation"
+                        )
+                    else:
+                        matched = True
+                        has_proof = False
+                        finding_status = "Suspected"
+                        confidence = "Low"
+                        points = 15
+                        proof_of_concept = "Extra 'admin' field accepted at registration but the stored privilege was not verified; exploit proof not established"
                 else:
                     matched = True
                     has_proof = False
                     finding_status = "Suspected"
                     confidence = "Low"
                     points = 10
-                    proof_of_concept = "Object ID path queried without confirmed sensitive object disclosure"
+                    proof_of_concept = "Extra field submitted in write request without confirmed privilege change"
 
         # BOLA / IDOR Proof Verification (fallback)
         if not matched and resp_status in [200, 201]:
@@ -509,16 +876,22 @@ class SignatureDetector:
             has_sensitive_data = any(re.search(pat, resp_body, re.I) for pat in [r"\"email\":", r"\"ssn\":", r"\"password\":", r"\"role\":", r"\"token\":", r"\"username\":"])
 
             if has_bola_pattern and has_sensitive_data and not auth_header:
+                # AUDIT-5: same as the branch above — unauthenticated
+                # disclosure is not a proven cross-identity failure.
                 matched = True
-                has_proof = True
+                has_proof = False
                 attack_type = "BOLA_IDOR"
-                pattern_matched = "Object ID access returned sensitive user data or succeeded without authorization"
-                finding_status = "Confirmed"
-                confidence = "High"
-                points = 40
-                proof_of_concept = "Unauthorized object access returned sensitive object properties in 200 OK body"
+                pattern_matched = "Unauthenticated object access returned sensitive user data"
+                finding_status = "Suspected"
+                confidence = "Low"
+                points = 15
+                proof_of_concept = "Unauthenticated access returned sensitive object properties, but no cross-identity access failure was proven; the endpoint may be public — Confirmed requires a canary-verified cross-identity proof"
 
-        # Verbose Stack Traces Verification
+        # Verbose Stack Traces Verification. NOT baseline-scoped: this is a
+        # passive exposure check, not a probe-caused claim — a traceback in
+        # the response is exposure whether or not the baseline shows it too
+        # (the baseline is the same endpoint's normal response). Scoping
+        # AUDIT-1 here suppressed real exposure (VAmPI _debug passwords).
         if not matched and resp_status not in [404, 401, 403, 405, 429, 502, 503, 504]:
             for err_pat in self.VERBOSE_ERROR_PATTERNS:
                 if re.search(err_pat, resp_body):
@@ -532,7 +905,9 @@ class SignatureDetector:
                     proof_of_concept = f"Verbose stack trace trace exposed in response: {err_pat}"
                     break
 
-        # Sensitive Data Exposure Verification
+        # Sensitive Data Exposure Verification. NOT baseline-scoped, same
+        # reason as above: plaintext credentials in the response are
+        # exposure as a property of the response, not of the probe.
         if not matched and resp_status not in [404, 401, 403, 405, 429, 502, 503, 504]:
             for sens_pat in self.SENSITIVE_DATA_PATTERNS:
                 if re.search(sens_pat, resp_body):
@@ -584,7 +959,7 @@ class SignatureDetector:
             "pattern_matched": pattern_matched,
             "finding_status": finding_status,
             "confidence": confidence,
-            "points": min(points, 40),
+            "points": min(points, 45),
             "proof_of_concept": proof_of_concept or ("No vulnerability proof criteria met" if not has_proof else "Vulnerability proof verified"),
             "missing_headers": missing_headers,
             "cors_policy": {"allow_origin": allow_origin, "allow_credentials": allow_credentials},

@@ -1,0 +1,48 @@
+{
+  "schema": "response-diff-14-v1",
+  "feature_keys": [
+    "status_changed",
+    "size_delta_ratio",
+    "time_delta_ratio",
+    "body_diff_ratio",
+    "content_type_changed",
+    "error_keyword_delta",
+    "payload_reflected",
+    "unsafe_reflection",
+    "status_class",
+    "response_size_log",
+    "response_time_s",
+    "error_keyword_count",
+    "sensitive_field_count",
+    "payload_length_log",
+    "encoded_method"
+  ],
+  "dataset": "/home/hatch/workspace/api-security-scanner/api-security-platform-main/api-security-scanner/ml_pipeline/datasets/response_diff_v1.csv",
+  "rows": 686,
+  "benign_rows": 434,
+  "anomalous_rows": 252,
+  "artifacts": {
+    "isolation_forest": "isolation_forest.pkl",
+    "feature_scaler": "feature_scaler.pkl",
+    "iforest_calibration": "iforest_calibration.json",
+    "tabular_ranker": "tabular_ranker.pkl",
+    "response_lstm": "response_lstm.pt",
+    "response_char_vocab": "response_char_vocab.json"
+  },
+  "response_lstm": {
+    "model": "response-body char LSTM (PayloadLSTM architecture)",
+    "trains_on": "target response bodies (first 512 chars), never payload text",
+    "dataset": "ml_pipeline/datasets/response_bodies_v1.csv",
+    "rows": 130,
+    "benign_rows": 114,
+    "anomalous_rows": 16,
+    "vocab_size": 93,
+    "max_len": 512,
+    "epochs": 200,
+    "train_accuracy": 1.0,
+    "grouped_holdout_accuracy": 0.9048,
+    "grouped_holdout_rows": 21,
+    "chosen_seed": 42,
+    "sanity_gates": "passed (sql error & xss reflection > 0.5; clean json & normal page < 0.5)"
+  }
+}
